@@ -71,6 +71,84 @@ static void take_anchor_from_next(VariantAllele& v, VariantAllele& q) {
     }
 }
 
+// WFA's scoring charges a mismatch (19) more than the gap extensions (1 on each side) that
+// moving a long insertion+deletion pair one column over saves, so the block that the pair
+// becomes can start (or end) with a mismatched base even when the bases after it match.
+// That base is then reported only inside the block: a SNP that the same site reports on its
+// own for other haplotypes is hidden in a large allele.  When a block's first base mismatches
+// and the next one matches, split it into the mismatch, the matched bases that follow it,
+// and the rest of the block; the same at the block's end.  The pieces are adjacent, so the
+// haplotype they spell is unchanged.  A rest that is a pure indel gets its anchor from the
+// matched bases before it.
+static void peel_block_edges(vector<VariantAllele>& variants) {
+    vector<VariantAllele> out;
+    out.reserve(variants.size());
+    for (const auto& v : variants) {
+        string ref = v.ref;
+        string alt = v.alt;
+        long pos = v.position;
+        if (ref.size() < 2 || alt.size() < 2 || ref == alt) {
+            out.push_back(v);
+            continue;
+        }
+        // leading mismatch, then matches
+        if (ref[0] != alt[0] && ref[1] == alt[1]) {
+            size_t m = 1;
+            while (m + 1 < ref.size() && m + 1 < alt.size() && ref[m + 1] == alt[m + 1]) {
+                ++m;
+            }
+            out.push_back(VariantAllele(ref.substr(0, 1), alt.substr(0, 1), pos));
+            out.push_back(VariantAllele(ref.substr(1, m), alt.substr(1, m), pos + 1));
+            ref = ref.substr(1 + m);
+            alt = alt.substr(1 + m);
+            pos += 1 + m;
+        }
+        // matches, then a trailing mismatch
+        vector<VariantAllele> tail;
+        size_t rl = ref.size();
+        size_t al = alt.size();
+        if (rl >= 2 && al >= 2 && ref[rl - 1] != alt[al - 1] && ref[rl - 2] == alt[al - 2]) {
+            size_t m = 1;
+            while (m + 1 < rl && m + 1 < al && ref[rl - 2 - m] == alt[al - 2 - m]) {
+                ++m;
+            }
+            tail.push_back(VariantAllele(ref.substr(rl - 1 - m, m), alt.substr(al - 1 - m, m),
+                                         pos + rl - 1 - m));
+            tail.push_back(VariantAllele(ref.substr(rl - 1), alt.substr(al - 1), pos + rl - 1));
+            ref = ref.substr(0, rl - 1 - m);
+            alt = alt.substr(0, al - 1 - m);
+        }
+        if (!ref.empty() || !alt.empty()) {
+            out.push_back(VariantAllele(ref, alt, pos));
+        }
+        out.insert(out.end(), tail.begin(), tail.end());
+    }
+    variants.swap(out);
+}
+
+// An insertion right after a one-base mismatch would take the mismatch as its anchor and
+// hide that SNP in the insertion's allele.  If the insertion ends with the mismatch's
+// alternate base, the same haplotype is spelled by putting the insertion, rotated by one
+// base, before the mismatch instead: there it takes its anchor from the base before, and the
+// SNP stays on its own.  Repeat while the insertion keeps meeting such mismatches.
+static void rotate_insertions_before_mismatches(vector<VariantAllele>& variants) {
+    for (size_t i = 1; i < variants.size(); ++i) {
+        for (size_t j = i; j >= 1; --j) {
+            VariantAllele& q = variants[j - 1];
+            VariantAllele& v = variants[j];
+            if (!(v.ref.empty() && !v.alt.empty()
+                  && q.ref.size() == 1 && q.alt.size() == 1 && q.ref != q.alt
+                  && v.alt.back() == q.alt[0])) {
+                break;
+            }
+            VariantAllele ins("", q.alt + v.alt.substr(0, v.alt.size() - 1), q.position);
+            VariantAllele snp = q;
+            variants[j - 1] = ins;
+            variants[j] = snp;
+        }
+    }
+}
+
 // parsedAlternates returns a hash of 'ref' and a vector of alts. A
 // single record may be split into multiple records with new
 // 'refs'. In this function Smith-Waterman is used with padding on
@@ -313,6 +391,8 @@ map<string, pair<vector<VariantAllele>,bool> > WfaVariant::wfa_parsedAlternates(
                     break;
                 } // switch mtype
             }
+            peel_block_edges(variants);
+            rotate_insertions_before_mismatches(variants);
             if (includePreviousBaseForIndels) {
                 for (uint64_t i = 0; i < variants.size(); ++i) {
                     auto& v = variants[i];

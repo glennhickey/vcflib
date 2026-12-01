@@ -161,6 +161,19 @@ chr1 10 snp_ins2_1 G AACACACACACAC 1|0
 
 ```
 
+## Mismatches at the edge of a block
+
+Where an allele differs from the reference over a stretch, the alignment can put a deletion and an insertion side by side, and vcfwave reports them as one block.  The alignment's scoring charges a mismatch more than lengthening that deletion and insertion by one base each, so a mismatch a few bases before the block can end up inside it, along with the matching bases in between.  The mismatch is then reported only in the block, and other haplotypes that carry it as a SNP don't match.  vcfwave splits such a mismatch off the start or end of a block.  The T>G at 11 below used to be the first base of the block `TGATGGCCTCGAACCGGCGGGTCAAAGT` > `GGATGGATATACTATATTCGGGAG`:
+
+```python
+>>> sh("printf '##fileformat=VCFv4.2\\n#CHROM\\tPOS\\tID\\tREF\\tALT\\tQUAL\\tFILTER\\tINFO\\tFORMAT\\tS1\\nchr1\\t10\\tblock\\tCTGATGGCCTCGAACCGGCGGGTCAAAGTCA\\tCGGATGGATATACTATATTCGGGAGCA\\t60\\tPASS\\t.\\tGT\\t0|1\\n' | vcfwave | grep -v '^#' | cut -f1-5,10 | tr '\\t' ' '")
+chr1 11 block_1 T G 0|1
+chr1 17 block_2 CCTCGAACCGGCGGGTCAAAGT ATATACTATATTCGGGAG 0|1
+
+```
+
+In the same way, an insertion right after a mismatch would take the mismatch as its anchor base.  If the insertion ends with the mismatch's alternate base, vcfwave moves it in front of the mismatch, where it spells the same haplotype and the mismatch stays a SNP.
+
 ## Inversions
 
 We can also handle inversions.
