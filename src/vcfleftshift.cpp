@@ -16,6 +16,8 @@
 // that carries it.  The bases it moves across are reference on all of those haplotypes, so the
 // move changes none of their sequences.
 
+#include "vcf-fast-io.hpp"
+
 #include <htslib/faidx.h>
 
 #include <getopt.h>
@@ -23,13 +25,37 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <set>
 #include <string>
+#include <string_view>
 #include <vector>
 
 using namespace std;
+using namespace vcflib::fastio;
+
+namespace {
+
+inline char fast_upper(char c) {
+    return static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+}
+
+inline void upper_inplace(std::string& s) {
+    for (char& c : s) c = fast_upper(c);
+}
+
+inline void write_int64(BufferedWriter& w, int64_t v) {
+    if (v < 0) {
+        w.put_char('-');
+        v = -v;
+    }
+    w.write_uint(static_cast<uint64_t>(v));
+}
+
+} // namespace
 
 static void printSummary(char** argv) {
     cerr << "usage: " << argv[0] << " -f ref.fa [options] < in.vcf > out.vcf" << endl
@@ -65,9 +91,20 @@ public:
         }
     }
     ~RefCache() { fai_destroy(fai); }
-    // 1-based inclusive range, upper case; empty if out of range or unknown sequence
-    string get(const string& chrom, int64_t start, int64_t end) {
-        if (start < 1 || end < start) return "";
+    // 1-based inclusive range, upper case; empty if out of range or unknown sequence.
+    // Returned string_view is valid until the next ensure() call.
+    std::string_view getView(const string& chrom, int64_t start, int64_t end) {
+        if (start < 1 || end < start) return {};
+        if (!ensure(chrom, start, end)) return {};
+        return std::string_view(cache.data() + (start - cacheStart), static_cast<size_t>(end - start + 1));
+    }
+    char getChar(const string& chrom, int64_t pos) {
+        if (pos < 1) return '\0';
+        if (!ensure(chrom, pos, pos)) return '\0';
+        return cache[static_cast<size_t>(pos - cacheStart)];
+    }
+private:
+    bool ensure(const string& chrom, int64_t start, int64_t end) {
         if (chrom != cacheChrom && !faidx_has_seq(fai, chrom.c_str())) {
             cerr << "error: sequence " << chrom << " is not in the reference" << endl;
             exit(1);
@@ -81,18 +118,17 @@ public:
                 if (seq) free(seq);
                 cacheChrom.clear();
                 cache.clear();
-                return "";
+                return false;
             }
             cache.assign(seq, len);
             free(seq);
-            for (auto& c : cache) c = toupper(c);
+            upper_inplace(cache);
             cacheChrom = chrom;
             cacheStart = fetchStart;
-            if (end >= cacheStart + (int64_t)cache.size()) return "";
+            if (end >= cacheStart + (int64_t)cache.size()) return false;
         }
-        return cache.substr(start - cacheStart, end - start + 1);
+        return true;
     }
-private:
     faidx_t* fai = nullptr;
     string cacheChrom;
     int64_t cacheStart = 0;
@@ -102,7 +138,7 @@ private:
 
 struct Record {
     string line;                  // kept as is apart from POS, REF and ALT
-    vector<size_t> tabs;          // positions of the first five tabs in line
+    size_t tabs[5];               // positions of the first five tabs in line
     string chrom;
     int64_t pos = 0;
     string ref;
@@ -112,74 +148,163 @@ struct Record {
     bool changed = false;
 };
 
-static vector<string> split(const string& s, char d) {
-    vector<string> out;
-    size_t b = 0;
-    for (size_t e = s.find(d); e != string::npos; b = e + 1, e = s.find(d, b)) out.push_back(s.substr(b, e - b));
-    out.push_back(s.substr(b));
-    return out;
-}
-
-static bool plainBases(const string& s) {
+static bool plainBases(std::string_view s) {
     if (s.empty()) return false;
     for (char c : s) {
-        char u = toupper(c);
+        char u = fast_upper(c);
         if (u != 'A' && u != 'C' && u != 'G' && u != 'T' && u != 'N') return false;
     }
     return true;
 }
 
 // parse what's needed out of a data line
-static bool parseRecord(const string& line, Record& rec) {
-    rec.line = line;
-    rec.tabs.clear();
-    size_t p = 0;
-    for (int i = 0; i < 5; ++i) {
-        p = line.find('\t', p);
-        if (p == string::npos) return false;
-        rec.tabs.push_back(p++);
-    }
-    rec.chrom = line.substr(0, rec.tabs[0]);
-    rec.pos = atoll(line.c_str() + rec.tabs[0] + 1);
-    rec.ref = line.substr(rec.tabs[2] + 1, rec.tabs[3] - rec.tabs[2] - 1);
-    rec.alts = split(line.substr(rec.tabs[3] + 1, rec.tabs[4] - rec.tabs[3] - 1), ',');
-    rec.editable = rec.alts.size() == 1 && plainBases(rec.ref) && plainBases(rec.alts[0]);
-    for (auto& c : rec.ref) c = toupper(c);
-    if (rec.editable) for (auto& c : rec.alts[0]) c = toupper(c);
+static bool parseRecord(string&& line, Record& rec, std::string& cached_fmt, int& cached_gt_idx) {
+    rec.line = std::move(line);
+    const char* base = rec.line.data();
+    const char* end = base + rec.line.size();
 
-    // genotypes: FORMAT is column 9, samples follow
-    rec.calls.clear();
-    vector<string> rest = split(line.substr(rec.tabs[4] + 1), '\t');
-    // rest: QUAL FILTER INFO FORMAT samples...
-    if (rest.size() < 5) return true;
-    vector<string> format = split(rest[3], ':');
-    auto gtIt = find(format.begin(), format.end(), "GT");
-    if (gtIt == format.end()) return true;
-    size_t gtIndex = gtIt - format.begin();
-    for (size_t s = 4; s < rest.size(); ++s) {
-        const string& sample = rest[s];
-        // the GT subfield
-        size_t b = 0;
-        for (size_t k = 0; k < gtIndex && b != string::npos; ++k) {
-            b = sample.find(':', b);
-            if (b != string::npos) ++b;
+    const char* cur = base;
+    for (int i = 0; i < 5; ++i) {
+        const char* t = find_byte(cur, end, '\t');
+        if (t == end) return false;
+        rec.tabs[i] = static_cast<size_t>(t - base);
+        cur = t + 1;
+    }
+
+    rec.chrom.assign(base, rec.tabs[0]);
+    // fast non-negative/signed integer parse for POS
+    {
+        const char* p = base + rec.tabs[0] + 1;
+        int64_t v = 0;
+        while (p < base + rec.tabs[1] && *p >= '0' && *p <= '9') {
+            v = v * 10 + (*p - '0');
+            ++p;
         }
-        if (b == string::npos) continue;
-        size_t e = sample.find(':', b);
-        string gt = sample.substr(b, e == string::npos ? string::npos : e - b);
+        rec.pos = v;
+    }
+
+    std::string_view ref_sv(base + rec.tabs[2] + 1, rec.tabs[3] - rec.tabs[2] - 1);
+    rec.ref.assign(ref_sv.data(), ref_sv.size());
+
+    std::string_view alt_sv(base + rec.tabs[3] + 1, rec.tabs[4] - rec.tabs[3] - 1);
+    rec.alts.clear();
+    {
+        const char* ap = alt_sv.data();
+        const char* aend = ap + alt_sv.size();
+        while (ap <= aend) {
+            const char* comma = find_byte(ap, aend, ',');
+            rec.alts.emplace_back(ap, static_cast<size_t>(comma - ap));
+            if (comma == aend) break;
+            ap = comma + 1;
+        }
+    }
+
+    rec.editable = rec.alts.size() == 1 && plainBases(rec.ref) && plainBases(rec.alts[0]);
+    upper_inplace(rec.ref);
+    if (rec.editable) upper_inplace(rec.alts[0]);
+
+    // genotypes: FORMAT is column 9 (tabs[7]+1 .. tabs[8]), samples follow
+    rec.calls.clear();
+    const char* t5 = find_byte(cur, end, '\t'); if (t5 == end) return true; // QUAL end
+    const char* t6 = find_byte(t5 + 1, end, '\t'); if (t6 == end) return true; // FILTER end
+    const char* t7 = find_byte(t6 + 1, end, '\t'); if (t7 == end) return true; // INFO end
+    const char* t8 = find_byte(t7 + 1, end, '\t'); if (t8 == end) return true; // FORMAT end
+
+    std::string_view fmt(t7 + 1, static_cast<size_t>(t8 - (t7 + 1)));
+    int gtIndex = find_gt_index(fmt, cached_fmt, cached_gt_idx);
+    if (gtIndex < 0) return true;
+
+    if (gtIndex == 0 && fmt.size() == 2) {
+        // Fast GT-only single-pass byte loop (no per-sample memchr calls)
+        int s_idx = 0;
         int h = 0;
-        size_t i = 0;
-        while (i <= gt.size()) {
-            size_t j = gt.find_first_of("|/", i);
-            string a = gt.substr(i, j == string::npos ? string::npos : j - i);
-            if (!a.empty() && a != "." && a != "0") {
-                int allele = atoi(a.c_str());
-                if (allele > 0) rec.calls.push_back(make_pair((int)((s - 4) * 2 + h), allele));
+        int allele = 0;
+        bool valid = true;
+        bool has_digits = false;
+        bool in_trailing = false;
+        auto flush_hap = [&]() {
+            if (h <= 1 && valid && has_digits && allele > 0) {
+                rec.calls.emplace_back(s_idx * 2 + h, allele);
             }
             ++h;
-            if (j == string::npos || h > 1) break;
-            i = j + 1;
+            allele = 0;
+            valid = false;
+            has_digits = false;
+        };
+        for (const char* p = t8 + 1; p < end; ++p) {
+            const unsigned char ch = static_cast<unsigned char>(*p);
+            if (ch == '\t') {
+                if (!in_trailing) flush_hap();
+                ++s_idx;
+                h = 0;
+                allele = 0;
+                has_digits = false;
+                valid = true;
+                in_trailing = false;
+            } else if (!in_trailing) {
+                if (ch == '|' || ch == '/') {
+                    flush_hap();
+                    valid = true;
+                } else if (ch == ':') {
+                    flush_hap();
+                    in_trailing = true;
+                } else if (ch >= '0' && ch <= '9') {
+                    allele = allele * 10 + (ch - '0');
+                    has_digits = true;
+                } else {
+                    valid = false;
+                }
+            }
         }
+        if (!in_trailing) flush_hap();
+        return true;
+    }
+
+    const char* sp = t8 + 1;
+    int s_idx = 0;
+    while (sp <= end) {
+        const char* s_end = find_byte(sp, end, '\t');
+        const char* gt_p = sp;
+        bool has_gt = true;
+        for (int k = 0; k < gtIndex; ++k) {
+            const char* c = find_byte(gt_p, s_end, ':');
+            if (c == s_end) {
+                has_gt = false;
+                break;
+            }
+            gt_p = c + 1;
+        }
+        if (has_gt) {
+            const char* gt_end = find_byte(gt_p, s_end, ':');
+            int h = 0;
+            const char* p = gt_p;
+            while (p <= gt_end) {
+                const char* sep = p;
+                while (sep < gt_end && *sep != '|' && *sep != '/') ++sep;
+                if (sep > p && !(sep - p == 1 && (*p == '.' || *p == '0'))) {
+                    // parse allele integer
+                    int allele = 0;
+                    bool valid = true;
+                    for (const char* d = p; d < sep; ++d) {
+                        if (*d >= '0' && *d <= '9') {
+                            allele = allele * 10 + (*d - '0');
+                        } else {
+                            valid = false;
+                            break;
+                        }
+                    }
+                    if (valid && allele > 0) {
+                        rec.calls.emplace_back(s_idx * 2 + h, allele);
+                    }
+                }
+                ++h;
+                if (sep >= gt_end || h > 1) break;
+                p = sep + 1;
+            }
+        }
+        ++s_idx;
+        if (s_end == end) break;
+        sp = s_end + 1;
     }
     return true;
 }
@@ -200,21 +325,40 @@ struct Stats {
 
 // trim and left-align one biallelic record, not moving it to a position <= limit
 static void normalize(Record& rec, RefCache& refs, int64_t limit, bool mayMove, Stats& stats) {
-    string r = rec.ref;
-    string a = rec.alts[0];
+    const string& r_orig = rec.ref;
+    const string& a_orig = rec.alts[0];
     int64_t pos = rec.pos;
-    if (r == a) return;
-    if (refs.get(rec.chrom, pos, pos + (int64_t)r.size() - 1) != r) {
+    if (r_orig == a_orig) return;
+    if (refs.getView(rec.chrom, pos, pos + (int64_t)r_orig.size() - 1) != r_orig) {
         ++stats.refMismatch;
         return;
     }
-    if (r.size() != a.size()) ++stats.indels;
+    if (r_orig.size() != a_orig.size()) ++stats.indels;
+
+    size_t r_len = r_orig.size();
+    size_t a_len = a_orig.size();
+    std::string shifted; // bases fetched while shifting left, in reverse order (shifted[0] is rightmost)
+
+    auto get_back = [&](const std::string& orig, size_t cur_len) -> char {
+        if (cur_len > shifted.size()) {
+            return orig[cur_len - shifted.size() - 1];
+        }
+        return shifted[shifted.size() - cur_len];
+    };
+
+    auto get_front = [&](const std::string& orig, size_t cur_len, size_t idx) -> char {
+        if (idx < shifted.size()) {
+            return shifted[shifted.size() - 1 - idx];
+        }
+        return orig[idx - shifted.size()];
+    };
+
     bool wanted = false; // would have moved further without the limit
-    while (!r.empty() && !a.empty() && r.back() == a.back()) {
-        if (r.size() > 1 && a.size() > 1) {
+    while (r_len > 0 && a_len > 0 && get_back(r_orig, r_len) == get_back(a_orig, a_len)) {
+        if (r_len > 1 && a_len > 1) {
             // drop a shared last base: no move
-            r.pop_back();
-            a.pop_back();
+            --r_len;
+            --a_len;
             continue;
         }
         // one allele would be empty: move left one base, taking that base as the new anchor
@@ -223,44 +367,68 @@ static void normalize(Record& rec, RefCache& refs, int64_t limit, bool mayMove, 
             wanted = true;
             break;
         }
-        string b = refs.get(rec.chrom, pos - 1, pos - 1);
-        if (b.empty()) break;
-        r = b + r.substr(0, r.size() - 1);
-        a = b + a.substr(0, a.size() - 1);
+        char b = refs.getChar(rec.chrom, pos - 1);
+        if (b == '\0') break;
+        shifted.push_back(b);
         --pos;
     }
+
     // drop shared first bases, keeping one
-    while (r.size() > 1 && a.size() > 1 && r[0] == a[0]) {
-        r.erase(0, 1);
-        a.erase(0, 1);
+    size_t ltrim = 0;
+    while (r_len - ltrim > 1 && a_len - ltrim > 1 &&
+           get_front(r_orig, r_len, ltrim) == get_front(a_orig, a_len, ltrim)) {
+        ++ltrim;
         ++pos;
     }
+
     if (wanted) ++stats.limited;
     if (pos < rec.pos) ++stats.moved;
-    if (r != rec.ref || a != rec.alts[0] || pos != rec.pos) {
-        if (pos >= rec.pos) ++stats.trimmed;
-        rec.ref = r;
-        rec.alts[0] = a;
-        rec.pos = pos;
-        rec.changed = true;
+
+    size_t final_r_len = r_len - ltrim;
+    size_t final_a_len = a_len - ltrim;
+    if (pos != rec.pos || final_r_len != r_orig.size() || final_a_len != a_orig.size() || !shifted.empty()) {
+        string r_new;
+        r_new.reserve(final_r_len);
+        for (size_t i = ltrim; i < r_len; ++i) r_new.push_back(get_front(r_orig, r_len, i));
+
+        string a_new;
+        a_new.reserve(final_a_len);
+        for (size_t i = ltrim; i < a_len; ++i) a_new.push_back(get_front(a_orig, a_len, i));
+
+        if (r_new != rec.ref || a_new != rec.alts[0] || pos != rec.pos) {
+            if (pos >= rec.pos) ++stats.trimmed;
+            rec.ref = std::move(r_new);
+            rec.alts[0] = std::move(a_new);
+            rec.pos = pos;
+            rec.changed = true;
+        }
     }
 }
 
-static void writeRecord(const Record& rec) {
+static void writeRecord(const Record& rec, BufferedWriter& writer) {
     if (!rec.changed) {
-        cout << rec.line << '\n';
+        writer.write(rec.line);
+        writer.put_char('\n');
         return;
     }
     const string& l = rec.line;
     // CHROM, POS, the ID with the tabs around it, REF, ALT, then the rest from the fifth tab on
-    cout << rec.chrom << '\t' << rec.pos << l.substr(rec.tabs[1], rec.tabs[2] - rec.tabs[1] + 1)
-         << rec.ref << '\t' << rec.alts[0] << l.substr(rec.tabs[4]) << '\n';
+    writer.write(rec.chrom);
+    writer.put_char('\t');
+    write_int64(writer, rec.pos);
+    writer.write(l.data() + rec.tabs[1], rec.tabs[2] - rec.tabs[1] + 1);
+    writer.write(rec.ref);
+    writer.put_char('\t');
+    writer.write(rec.alts[0]);
+    writer.write(l.data() + rec.tabs[4], l.size() - rec.tabs[4]);
+    writer.put_char('\n');
 }
 
 // all records at one position: limits come from earlier positions only, so their order
 // within the group does not matter
-static void processGroup(vector<Record>& group, vector<int64_t>& lastEnd, RefCache& refs, Stats& stats) {
-    vector<int> count;
+static void processGroup(vector<Record>& group, vector<int64_t>& lastEnd, vector<int>& count,
+                         RefCache& refs, Stats& stats, BufferedWriter& writer) {
+    std::fill(count.begin(), count.end(), 0);
     for (const auto& rec : group) {
         for (const auto& call : rec.calls) {
             if (call.first >= (int)lastEnd.size()) lastEnd.resize(call.first + 1, 0);
@@ -287,7 +455,7 @@ static void processGroup(vector<Record>& group, vector<int64_t>& lastEnd, RefCac
         for (const auto& call : rec.calls) {
             lastEnd[call.first] = max(lastEnd[call.first], alleleEnd(rec, call.second));
         }
-        writeRecord(rec);
+        writeRecord(rec, writer);
     }
     group.clear();
 }
@@ -313,28 +481,33 @@ int main(int argc, char** argv) {
         printSummary(argv);
         return 1;
     }
-    ios_base::sync_with_stdio(false);
     RefCache refs(fasta);
     Stats stats;
     vector<int64_t> lastEnd;
+    vector<int> count;
     vector<Record> group;
     set<string> doneChroms;
+    LineReader reader(stdin, nullptr);
+    BufferedWriter writer(stdout);
     string line;
     string chrom;
+    string cached_fmt;
+    int cached_gt_idx = -1;
     int64_t lastPos = 0;
-    while (getline(cin, line)) {
+    while (reader.next_line(line)) {
         if (line.empty()) continue;
         if (line[0] == '#') {
-            cout << line << '\n';
+            writer.write(line);
+            writer.put_char('\n');
             continue;
         }
         Record rec;
-        if (!parseRecord(line, rec)) {
-            cerr << "error: could not parse VCF line: " << line.substr(0, 200) << endl;
+        if (!parseRecord(std::move(line), rec, cached_fmt, cached_gt_idx)) {
+            cerr << "error: could not parse VCF line: " << rec.line.substr(0, 200) << endl;
             return 1;
         }
         if (rec.chrom != chrom) {
-            if (!group.empty()) processGroup(group, lastEnd, refs, stats);
+            if (!group.empty()) processGroup(group, lastEnd, count, refs, stats, writer);
             if (!chrom.empty()) doneChroms.insert(chrom);
             if (doneChroms.count(rec.chrom)) {
                 cerr << "error: input is not sorted: " << rec.chrom << " appears again after " << chrom << endl;
@@ -347,13 +520,13 @@ int main(int argc, char** argv) {
             cerr << "error: input is not sorted: " << chrom << ":" << rec.pos << " after " << chrom << ":" << lastPos << endl;
             return 1;
         } else if (rec.pos != lastPos && !group.empty()) {
-            processGroup(group, lastEnd, refs, stats);
+            processGroup(group, lastEnd, count, refs, stats, writer);
         }
         lastPos = rec.pos;
-        group.push_back(move(rec));
+        group.push_back(std::move(rec));
     }
-    if (!group.empty()) processGroup(group, lastEnd, refs, stats);
-    cout.flush();
+    if (!group.empty()) processGroup(group, lastEnd, count, refs, stats, writer);
+    writer.flush();
     if (printStats) {
         cerr << "records\t" << stats.records << endl
              << "not biallelic or not plain bases (passed through)\t" << stats.skipped << endl
