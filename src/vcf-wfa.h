@@ -9,9 +9,29 @@
 
 #pragma once
 
+#include <string>
+#include <vector>
 #include <wavefront/wfa.hpp>
+#include "rkmh.hpp"
 
 namespace vcflib {
+
+struct WfaThreadCache {
+    wavefront_aligner_t* aligner_high = nullptr;
+    wavefront_aligner_t* aligner_ultralow = nullptr;
+    int cached_threads = 0;
+
+    std::string last_ref;
+    int last_inv_kmer = -1;
+    int last_inv_min = -1;
+    std::vector<rkmh::hash_t> ref_sketch_fwd;
+    std::vector<rkmh::hash_t> ref_sketch_rev;
+
+    ~WfaThreadCache() {
+        if (aligner_high) wavefront_aligner_delete(aligner_high);
+        if (aligner_ultralow) wavefront_aligner_delete(aligner_ultralow);
+    }
+};
 
 class WfaVariant : public Variant
 {
@@ -30,7 +50,8 @@ public:
            int invKmerLen = 17,
            int invMinLen = 1000,
            int threads = 1,
-           bool debug = false);
+           bool debug = false,
+           WfaThreadCache* cache = nullptr);
 };
 
 }

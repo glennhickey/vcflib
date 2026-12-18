@@ -8,30 +8,229 @@
     This software is published under the MIT License. See the LICENSE file.
 */
 
-#include <algorithm>
-#include <string>
-#include <utility>
-#include <vector>
-#include <iostream>
-#include <cstdlib>
-#include <sstream>
-
-#include <getopt.h>
-#ifdef WFA_PARALLEL
-#include <omp.h>
-#endif
-
 #include "Variant.h"
 #include "vcf-wfa.h"
+#include "vcf-fast-io.hpp"
 #include "convert.h"
 #include "split.h"
 #include "progress.h"
 
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <sys/stat.h>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+#include <getopt.h>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
 using namespace std;
 using namespace vcflib;
+using namespace vcflib::fastio;
 
 #define ALLELE_NULL -1
 #define ALLELE_NULL2 -200 // large number brings out issues
+
+namespace {
+
+// Parse cols 0..7 via Variant::parse(head, false) and extract flat GT calls directly from cols 8+.
+bool parse_decomposed_record(const std::string& line,
+                             WfaVariant& var,
+                             size_t expected_samples,
+                             std::vector<int>& flat_gts,
+                             std::vector<uint32_t>& sample_gt_offsets) {
+    const char* base = line.data();
+    const char* end = base + line.size();
+    const char* cur = base;
+    const char* tabs[9];
+    for (int i = 0; i < 9; ++i) tabs[i] = end;
+    int n_tabs = 0;
+    for (int i = 0; i < 9; ++i) {
+        const char* t = find_byte(cur, end, '\t');
+        tabs[i] = t;
+        if (t == end) {
+            n_tabs = i;
+            break;
+        }
+        n_tabs = i + 1;
+        cur = t + 1;
+    }
+
+    std::string head(base, static_cast<size_t>(tabs[7] - base));
+    var.parse(head, false);
+
+    flat_gts.clear();
+    sample_gt_offsets.clear();
+    if (n_tabs >= 9 && expected_samples > 0) {
+        std::string_view fmt(tabs[7] + 1, static_cast<size_t>(tabs[8] - (tabs[7] + 1)));
+        std::string dummy_fmt;
+        int gt_idx = -1;
+        gt_idx = find_gt_index(fmt, dummy_fmt, gt_idx);
+        sample_gt_offsets.reserve(expected_samples + 1);
+        flat_gts.reserve(expected_samples * 2);
+
+        const char* sp = tabs[8] + 1;
+        size_t s_count = 0;
+        while (sp <= end) {
+            const char* s_end = find_byte(sp, end, '\t');
+            sample_gt_offsets.push_back(static_cast<uint32_t>(flat_gts.size()));
+            const char* gt_p = sp;
+            bool has_gt = (gt_idx >= 0);
+            for (int k = 0; k < gt_idx && has_gt; ++k) {
+                const char* c = find_byte(gt_p, s_end, ':');
+                if (c == s_end) has_gt = false;
+                else gt_p = c + 1;
+            }
+            if (has_gt) {
+                const char* gt_end = (gt_idx == 0 && fmt.size() == 2 && find_byte(gt_p, s_end, ':') == s_end)
+                    ? s_end
+                    : find_byte(gt_p, s_end, ':');
+                const char* p = gt_p;
+                while (p <= gt_end) {
+                    const char* sep = p;
+                    while (sep < gt_end && *sep != '|' && *sep != '/') ++sep;
+                    if (sep - p == 1 && *p == '.') {
+                        flat_gts.push_back(ALLELE_NULL2);
+                    } else if (sep > p) {
+                        int val = 0;
+                        bool neg = (*p == '-');
+                        for (const char* d = p + (neg ? 1 : 0); d < sep && *d >= '0' && *d <= '9'; ++d) {
+                            val = val * 10 + (*d - '0');
+                        }
+                        flat_gts.push_back(neg ? -val : val);
+                    }
+                    if (sep >= gt_end) break;
+                    p = sep + 1;
+                }
+            } else {
+                flat_gts.push_back(ALLELE_NULL2);
+            }
+            ++s_count;
+            if (s_end == end) break;
+            sp = s_end + 1;
+        }
+        sample_gt_offsets.push_back(static_cast<uint32_t>(flat_gts.size()));
+        if (s_count < expected_samples) {
+            cerr << "error: more sample names in header than sample fields" << endl << "line: " << line << endl;
+            exit(1);
+        }
+        if (s_count > expected_samples) {
+            cerr << "error: more sample fields than samples listed in header" << endl << "line: " << line << endl;
+            exit(1);
+        }
+    }
+    return true;
+}
+
+enum class InfoSlotKind : uint8_t {
+    STATIC_KV, DYN_AC, DYN_AF, DYN_AN, DYN_AT, DYN_PARSE, DYN_TYPE, DYN_LEN, DYN_INV
+};
+struct InfoSlot {
+    InfoSlotKind kind = InfoSlotKind::STATIC_KV;
+    std::string static_rendered;
+};
+
+void build_info_plan(const WfaVariant& var, const std::string& parseFlag, std::vector<InfoSlot>& plan) {
+    std::vector<std::string> ordered_keys_base = var.infoOrderedKeys;
+    ordered_keys_base.push_back("ORIGIN");
+    ordered_keys_base.push_back("LEN");
+    ordered_keys_base.push_back("INV");
+    ordered_keys_base.push_back("TYPE");
+
+    std::unordered_set<std::string> lookup_keys;
+    lookup_keys.reserve(ordered_keys_base.size() * 2 + 8);
+    std::vector<std::string> all_keys;
+    all_keys.reserve(ordered_keys_base.size() + var.info.size() + var.infoFlags.size() + 2);
+
+    for (const auto& name : ordered_keys_base) {
+        lookup_keys.insert(name);
+        if (name == "TYPE" || name == "LEN" || name == "INV" || name == parseFlag) {
+            all_keys.push_back(name);
+        } else {
+            auto iit = var.info.find(name);
+            if ((iit != var.info.end() && !iit->second.empty()) ||
+                (var.infoFlags.count(name) && var.infoFlags.at(name))) {
+                all_keys.push_back(name);
+            }
+        }
+    }
+    std::vector<std::string> missing_keys;
+    for (const auto& [name1, _] : var.info) {
+        if (!lookup_keys.count(name1)) missing_keys.push_back(name1);
+    }
+    for (const auto& [name2, _] : var.infoFlags) {
+        if (!lookup_keys.count(name2)) missing_keys.push_back(name2);
+    }
+    if (!lookup_keys.count(parseFlag) && !var.info.count(parseFlag) && !var.infoFlags.count(parseFlag)) {
+        missing_keys.push_back(parseFlag);
+    }
+    std::sort(missing_keys.begin(), missing_keys.end());
+    all_keys.insert(all_keys.end(), missing_keys.begin(), missing_keys.end());
+
+    plan.clear();
+    plan.reserve(all_keys.size());
+    for (const auto& name : all_keys) {
+        InfoSlot slot;
+        if (name == "AC") slot.kind = InfoSlotKind::DYN_AC;
+        else if (name == "AF") slot.kind = InfoSlotKind::DYN_AF;
+        else if (name == "AN") slot.kind = InfoSlotKind::DYN_AN;
+        else if (name == "AT") slot.kind = InfoSlotKind::DYN_AT;
+        else if (name == parseFlag) slot.kind = InfoSlotKind::DYN_PARSE;
+        else if (name == "TYPE") slot.kind = InfoSlotKind::DYN_TYPE;
+        else if (name == "LEN") slot.kind = InfoSlotKind::DYN_LEN;
+        else if (name == "INV") slot.kind = InfoSlotKind::DYN_INV;
+
+        auto iit = var.info.find(name);
+        if (iit != var.info.end() && !iit->second.empty()) {
+            if (slot.kind != InfoSlotKind::DYN_TYPE && slot.kind != InfoSlotKind::DYN_LEN) {
+                slot.static_rendered.append(name);
+                slot.static_rendered.push_back('=');
+                for (size_t k = 0; k < iit->second.size(); ++k) {
+                    if (k > 0) slot.static_rendered.push_back(',');
+                    slot.static_rendered.append(iit->second[k]);
+                }
+            }
+        } else {
+            auto fit = var.infoFlags.find(name);
+            if (fit != var.infoFlags.end() && fit->second) slot.static_rendered = name;
+        }
+        plan.push_back(std::move(slot));
+    }
+}
+
+void format_sample_gts(const std::vector<int>& flat_gts,
+                       const std::vector<uint32_t>& sample_offsets,
+                       int altidx1,
+                       const std::vector<uint8_t>* nullified,
+                       std::string& out) {
+    out.append("\tGT");
+    const bool has_null = (nullified != nullptr && !nullified->empty());
+    for (size_t s = 0; s + 1 < sample_offsets.size(); ++s) {
+        out.push_back('\t');
+        const uint32_t b = sample_offsets[s];
+        const uint32_t e = sample_offsets[s + 1];
+        for (uint32_t h = b; h < e; ++h) {
+            if (h > b) out.push_back('|');
+            const int g = flat_gts[h];
+            if (g == ALLELE_NULL2 || (has_null && (*nullified)[h])) out.push_back('.');
+            else out.push_back((g == altidx1) ? '1' : '0');
+        }
+    }
+    out.push_back('\n');
+}
+
+} // namespace
 
 double convertStrDbl(const string& s) {
     double r;
@@ -205,23 +404,30 @@ int main(int argc, char** argv) {
         exit(1);
     }
 
-    #ifdef WFA_PARALLEL
+    #ifdef _OPENMP
     omp_set_num_threads(thread_count);
     #endif
 
     off_t file_size = -1;
+    FILE* raw_fp = nullptr;
+    gzFile gz_fp = nullptr;
+    bool close_raw = false;
 
     if (optind < argc) {
-        const string filename = argv[optind];
-        variantFile.open(filename);
-        file_size = get_file_size(filename.c_str());
-    }
-    else {
-        variantFile.open(std::cin);
-    }
-
-    if (!variantFile.is_open()) {
-        return 1;
+        const char* filename = argv[optind];
+        struct stat st;
+        if (stat(filename, &st) == 0) file_size = st.st_size;
+        if (is_gzip_file(filename)) {
+            gz_fp = gzopen(filename, "rb");
+            if (!gz_fp) return 1;
+            gzbuffer(gz_fp, IO_BUF_SIZE);
+        } else {
+            raw_fp = std::fopen(filename, "rb");
+            if (!raw_fp) return 1;
+            close_raw = true;
+        }
+    } else {
+        raw_fp = stdin;
     }
 
     // parse the alignment parameters
@@ -231,7 +437,7 @@ int main(int argc, char** argv) {
     for (const auto& s : p_str) { p.push_back(atoi(s.c_str())); }
 
     auto wfa_params = wavefront_aligner_attr_default;
-    wfa_params.memory_mode = wavefront_memory_ultralow; // note this is overridden in Variant.cpp
+    wfa_params.memory_mode = wavefront_memory_ultralow; // note this is overridden in vcf-wfa.cpp
     wfa_params.distance_metric = gap_affine_2p;
     wfa_params.affine2p_penalties.match = p[0];
     wfa_params.affine2p_penalties.mismatch = p[1];
@@ -241,11 +447,60 @@ int main(int argc, char** argv) {
     wfa_params.affine2p_penalties.gap_extension2 = p[5];
     wfa_params.alignment_scope = compute_alignment;
 
-    variantFile.addHeaderLine("##INFO=<ID=TYPE,Number=A,Type=String,Description=\"The type of allele, either snp, mnp, ins, del, or complex.\">");
-    variantFile.addHeaderLine("##INFO=<ID=LEN,Number=A,Type=Integer,Description=\"allele length\">");
-    variantFile.addHeaderLine("##INFO=<ID="+parseFlag+",Number=1,Type=String,Description=\"Decomposed from a complex record using vcflib vcfwave and alignment with WFA2-lib.\">");
-    variantFile.addHeaderLine("##INFO=<ID=INV,Number=0,Type=Flag,Description=\"Inversion detected\">");
-    cout << variantFile.header << endl;
+    LineReader reader(raw_fp, gz_fp);
+    BufferedWriter writer(stdout);
+
+    auto emit_wave_headers = [&]() {
+        writer.write("##INFO=<ID=TYPE,Number=A,Type=String,Description=\"The type of allele, either snp, mnp, ins, del, or complex.\">\n");
+        writer.write("##INFO=<ID=LEN,Number=A,Type=Integer,Description=\"allele length\">\n");
+        writer.write("##INFO=<ID=");
+        writer.write(parseFlag);
+        writer.write(",Number=1,Type=String,Description=\"Decomposed from a complex record using vcflib vcfwave and alignment with WFA2-lib.\">\n");
+        writer.write("##INFO=<ID=INV,Number=0,Type=Flag,Description=\"Inversion detected\">\n");
+    };
+
+    std::string line;
+    std::vector<std::string> sampleNames;
+    bool header_done = false;
+    bool has_first_data_line = false;
+
+    while (reader.next_line(line)) {
+        if (line.empty()) continue;
+        if (line[0] == '#') {
+            if (line.rfind("#CHROM", 0) == 0) {
+                // Extract sample names from columns 9..end
+                const char* base = line.data();
+                const char* end = base + line.size();
+                const char* cur = base;
+                int col = 0;
+                while (cur <= end) {
+                    const char* t = find_byte(cur, end, '\t');
+                    if (col >= 9) {
+                        sampleNames.emplace_back(cur, static_cast<size_t>(t - cur));
+                    }
+                    if (t == end) break;
+                    cur = t + 1;
+                    ++col;
+                }
+                emit_wave_headers();
+                writer.write(line);
+                writer.put_char('\n');
+                header_done = true;
+                break;
+            }
+            writer.write(line);
+            writer.put_char('\n');
+        } else {
+            emit_wave_headers();
+            header_done = true;
+            has_first_data_line = true;
+            break;
+        }
+    }
+    if (!header_done) {
+        emit_wave_headers();
+    }
+    writer.flush();
 
     double amount = 0.0, prev_amount = 0.0;
     uint64_t start = get_timestamp();
@@ -253,31 +508,41 @@ int main(int argc, char** argv) {
     if (!quiet)
         cerr << "vcfwave " << VCFLIB_VERSION << " processing..." << endl;
 
-    // Decompose one record. Returns true and writes the decomposed VCF output to
-    // `out` for records that are actually realigned; returns false WITHOUT
-    // writing for pass-through records (the driver renders those serially, so the
-    // historical carry-over of cout's float precision is preserved byte-for-byte).
-    // All configuration is captured by reference and only read; `var` and `out`
-    // are per-call, so this is safe to run concurrently on distinct records.
-    auto process_record = [&](WfaVariant& var, ostream& out) -> bool {
+    const int nthreads = max(1, thread_count);
+    std::vector<WfaThreadCache> thread_caches(static_cast<size_t>(nthreads));
 
-        // we can't decompose *1* bp events, these are already in simplest-form whether SNPs or indels
-        // we also don't handle anything larger than maxLength bp
-        int max_allele_length = 0;
-        for (const auto& allele: var.alt) {
-          if (debug) cerr << allele << ":" << allele.length() << "," << max_allele_length << endl;
-          if (allele.length() >= max_allele_length) {
-             max_allele_length = allele.length();
-             // cerr << max_allele_length << endl;
-          }
+    struct TrackKey {
+        std::string prefix;
+        const std::string* at_alt = nullptr;
+    };
+    struct TrackKeyLess {
+        bool operator()(const TrackKey& a, const TrackKey& b) const noexcept {
+            std::string_view a1 = a.prefix;
+            std::string_view a2 = a.at_alt ? std::string_view(*a.at_alt) : std::string_view();
+            std::string_view b1 = b.prefix;
+            std::string_view b2 = b.at_alt ? std::string_view(*b.at_alt) : std::string_view();
+            size_t ia = 0, ib = 0;
+            const size_t total_a = a1.size() + a2.size();
+            const size_t total_b = b1.size() + b2.size();
+            while (ia < total_a && ib < total_b) {
+                std::string_view sa = (ia < a1.size()) ? a1.substr(ia) : a2.substr(ia - a1.size());
+                std::string_view sb = (ib < b1.size()) ? b1.substr(ib) : b2.substr(ib - b1.size());
+                size_t n = std::min(sa.size(), sb.size());
+                int cmp = std::memcmp(sa.data(), sb.data(), n);
+                if (cmp != 0) return cmp < 0;
+                ia += n;
+                ib += n;
+            }
+            return total_a < total_b;
         }
+    };
 
-        if ((maxLength && max_allele_length > maxLength) || max_allele_length == 1 ||
-            (var.alt.size() == 1 &&
-             (var.ref.size() == 1 || (maxLength && var.ref.size() > maxLength)))) {
-            // nothing to do -- pass-through; rendered serially by the driver
-            return false;
-        }
+    auto process_line = [&](const std::string& raw_line, std::string& out, WfaThreadCache* cache, FILE* direct_stream) {
+        out.clear();
+        WfaVariant var(variantFile);
+        std::vector<int> flat_gts;
+        std::vector<uint32_t> sample_offsets;
+        parse_decomposed_record(raw_line, var, sampleNames.size(), flat_gts, sample_offsets);
 
         map<string, pair<vector<VariantAllele>, bool> > varAlleles =
            var.wfa_parsedAlternates(includePreviousBaseForIndels, useMNPs,
@@ -288,358 +553,470 @@ int main(int argc, char** argv) {
                                 inv_sketch_kmer,
                                 min_inv_len,
                                 wfa_thread_count, // cores per WFA alignment (-w); parallelism is mainly across records
-                                debug);  // bool debug=false
+                                debug,
+                                cache);
 
-        if (nextGen) {
-            // The following section post-process the results of wavefront and
-            // updates AC, AF and genotype values
-            typedef vector<int> Genotypes;
-            typedef vector<Genotypes> RecGenotypes;
-            struct trackinfo {
-                size_t pos0 = 0;
-                string ref0, alt0, ref1, algn;
-                size_t pos1 = 0;
-                size_t altidx;
-                int relpos;
-                int AC=-1,AN=-1;
-                double AF=-1;
-                string AT_ref, AT_alt;
-                int size = -99;
-                bool is_inv = false;
-                string type;
-                string origin;
-                RecGenotypes genotypes;
+        enum TrackType : uint8_t { TT_SNP = 0, TT_MNP = 1, TT_INS = 2, TT_DEL = 3 };
+        struct trackinfo {
+            string ref1, algn;
+            size_t pos1 = 0;
+            size_t altidx = 0;
+            int AC = -1, AN = -1;
+            double AF = -1;
+            const std::string* at_alt = nullptr;
+            int size = -99;
+            bool is_inv = false;
+            TrackType type_code = TT_SNP;
+            std::vector<uint8_t> nullified; // empty unless overlapped by a deletion
+        };
+
+        auto ac_it = var.info.find("AC");
+        auto af_it = var.info.find("AF");
+        auto at_it = var.info.find("AT");
+        auto an_it = var.info.find("AN");
+        const std::string* at_ref_ptr = (at_it != var.info.end() && !at_it->second.empty()) ? &at_it->second.at(0) : nullptr;
+
+        // O(1) lookup of alt0 -> first index in var.alt
+        std::unordered_map<std::string_view, size_t> alt_to_idx;
+        alt_to_idx.reserve(var.alt.size() * 2 + 1);
+        for (size_t i = 0; i < var.alt.size(); ++i) {
+            alt_to_idx.emplace(std::string_view(var.alt[i]), i);
+        }
+
+        // Preserve exact unique iteration order: varAlleles is sorted by alt0,
+        // and within each alt0 sort & deduplicate by (to_string(wfpos) + ":" + ref + "/" + aligned)
+        struct LocalEntry {
+            string wfkey;
+            string ref1, algn;
+            size_t pos1 = 0;
+        };
+        std::vector<LocalEntry> local_entries;
+        std::map<TrackKey, trackinfo, TrackKeyLess> track_variants;
+
+        for (auto& [alt0, wfvalue] : varAlleles) {
+            bool is_inv = wfvalue.second;
+            int alt_index = -1, AC = -1, AN = -1;
+            double AF = -1;
+            const std::string* at_alt_ptr = nullptr;
+            bool alt_meta_resolved = false;
+
+            local_entries.clear();
+            for (const auto& wfmatch : wfvalue.first) {
+                if (wfmatch.ref == wfmatch.alt) continue;
+                if (!alt_meta_resolved) {
+                    auto ait = alt_to_idx.find(std::string_view(alt0));
+                    if (ait == alt_to_idx.end()) {
+                        throw std::runtime_error("Unexpected value error for allele (inv=" + to_string(is_inv) + " " + alt0 + ")");
+                    }
+                    alt_index = static_cast<int>(ait->second);
+                    if (ac_it != var.info.end() && ac_it->second.size() > static_cast<size_t>(alt_index)) {
+                        AC = stoi(ac_it->second.at(alt_index));
+                    }
+                    if (af_it != var.info.end() && af_it->second.size() > static_cast<size_t>(alt_index)) {
+                        AF = stod(af_it->second.at(alt_index));
+                    }
+                    if (at_it != var.info.end() && at_it->second.size() > static_cast<size_t>(alt_index + 1)) {
+                        at_alt_ptr = &at_it->second.at(alt_index + 1);
+                    }
+                    if (an_it != var.info.end() && an_it->second.size() > static_cast<size_t>(alt_index)) {
+                        AN = stoi(an_it->second.at(alt_index));
+                    }
+                    alt_meta_resolved = true;
+                }
+                LocalEntry le;
+                le.pos1 = static_cast<size_t>(wfmatch.position);
+                le.wfkey.reserve(32 + wfmatch.ref.size() + wfmatch.alt.size());
+                append_uint(le.wfkey, le.pos1);
+                le.wfkey.push_back(':');
+                le.wfkey.append(wfmatch.ref);
+                le.wfkey.push_back('/');
+                le.wfkey.append(wfmatch.alt);
+                le.ref1 = wfmatch.ref;
+                le.algn = wfmatch.alt;
+                local_entries.push_back(std::move(le));
+            }
+            if (local_entries.empty()) continue;
+
+            if (local_entries.size() > 1) {
+                std::sort(local_entries.begin(), local_entries.end(), [](const LocalEntry& a, const LocalEntry& b) {
+                    return a.wfkey < b.wfkey;
+                });
+            }
+
+            for (size_t li = 0; li < local_entries.size(); ++li) {
+                if (li + 1 < local_entries.size() && local_entries[li].wfkey == local_entries[li + 1].wfkey) {
+                    continue; // duplicate within the same alt0: all fields are identical, keep last
+                }
+                auto& le = local_entries[li];
+                TrackKey key;
+                key.prefix.swap(le.wfkey);
+                key.prefix.push_back('_');
+                key.prefix.push_back(is_inv ? '1' : '0');
+                key.prefix.push_back('_');
+                key.at_alt = at_alt_ptr;
+
+                auto it = track_variants.find(key);
+                if (it != track_variants.end() && it->second.AN == AN) {
+                    it->second.AC += AC;
+                    it->second.AF += AF;
+                } else {
+                    trackinfo ti;
+                    ti.ref1 = std::move(le.ref1);
+                    ti.algn = std::move(le.algn);
+                    ti.pos1 = le.pos1;
+                    ti.altidx = static_cast<size_t>(alt_index);
+                    ti.AC = AC;
+                    ti.AF = AF;
+                    ti.AN = AN;
+                    ti.at_alt = at_alt_ptr;
+                    ti.is_inv = is_inv;
+                    track_variants.emplace(std::move(key), std::move(ti));
+                }
+            }
+        }
+        varAlleles.clear();
+
+        // Classify surviving variants and collect SNPs/MNPs + DELs for O(V log V) deletion nullification
+        std::vector<std::pair<uint32_t, trackinfo*>> snps_by_pos;
+        std::vector<trackinfo*> dels;
+        uint32_t max_mnp_len = 0;
+        for (auto& [_, v] : track_variants) {
+            auto ref_len = v.ref1.length();
+            auto aln_len = v.algn.length();
+            if (aln_len < ref_len) {
+                v.type_code = TT_DEL;
+                v.size = static_cast<int>(ref_len - aln_len);
+                dels.push_back(&v);
+            } else if (aln_len > ref_len) {
+                v.type_code = TT_INS;
+                v.size = static_cast<int>(aln_len - ref_len);
+            } else {
+                v.type_code = (ref_len == 1) ? TT_SNP : TT_MNP;
+                v.size = static_cast<int>(aln_len);
+                snps_by_pos.emplace_back(static_cast<uint32_t>(v.pos1), &v);
+                if (static_cast<uint32_t>(v.size) > max_mnp_len) {
+                    max_mnp_len = static_cast<uint32_t>(v.size);
+                }
+            }
+        }
+
+        if (!dels.empty() && !snps_by_pos.empty()) {
+            // Index haplotypes carrying each input ALT once
+            std::vector<std::vector<uint32_t>> haps_for_alt(var.alt.size() + 1);
+            for (size_t h = 0; h < flat_gts.size(); ++h) {
+                int g = flat_gts[h];
+                if (g > 0 && static_cast<size_t>(g) < haps_for_alt.size()) {
+                    haps_for_alt[static_cast<size_t>(g)].push_back(static_cast<uint32_t>(h));
+                }
+            }
+            std::sort(snps_by_pos.begin(), snps_by_pos.end(),
+                      [](const auto& a, const auto& b) { return a.first < b.first; });
+
+            for (trackinfo* dv : dels) {
+                const auto& del_haps = haps_for_alt[dv->altidx + 1];
+                if (del_haps.empty()) continue;
+                const uint32_t del_start_pos = static_cast<uint32_t>(dv->pos1 + dv->algn.length());
+                const uint32_t del_end_pos = del_start_pos + static_cast<uint32_t>(dv->size);
+                const uint32_t search_start = (del_start_pos > max_mnp_len) ? (del_start_pos - max_mnp_len) : 0;
+                auto it = std::lower_bound(
+                    snps_by_pos.begin(), snps_by_pos.end(), search_start,
+                    [](const std::pair<uint32_t, trackinfo*>& p, uint32_t val) { return p.first < val; });
+                for (; it != snps_by_pos.end() && it->first < del_end_pos; ++it) {
+                    trackinfo* var2 = it->second;
+                    const uint32_t pos1 = it->first;
+                    const uint32_t pos2 = pos1 + static_cast<uint32_t>(var2->size);
+                    const bool ov = (pos1 >= del_start_pos && pos1 < del_end_pos) ||
+                                    (pos2 >= del_start_pos && pos2 < del_end_pos);
+                    if (ov) {
+                        if (var2->nullified.empty()) {
+                            var2->nullified.assign(flat_gts.size(), 0);
+                        }
+                        for (uint32_t h : del_haps) {
+                            var2->nullified[h] = 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Format QUAL once per input record matching out.precision(2)
+        std::string qual_str;
+        {
+            std::ostringstream qoss;
+            qoss.precision(2);
+            qoss << var.quality;
+            qual_str = qoss.str();
+        }
+
+        const std::string& seq_out = var.sequenceName.empty() ? std::string(".") : var.sequenceName;
+        const std::string& filt_out = var.filter.empty() ? std::string(".") : var.filter;
+        const std::string origin_str = seq_out + ":" + to_string(var.position);
+
+        std::vector<InfoSlot> info_plan;
+        build_info_plan(var, parseFlag, info_plan);
+        std::string cached_gt_alt1;
+        if (var.alt.size() == 1 && !track_variants.empty()) {
+            format_sample_gts(flat_gts, sample_offsets, 1, nullptr, cached_gt_alt1);
+        }
+
+        static constexpr const char* TYPE_NAMES[4] = {"snp", "mnp", "ins", "del"};
+        int ct = 0;
+        for (const auto& [_, v] : track_variants) {
+            ++ct;
+            out.append(seq_out);
+            out.push_back('\t');
+            append_uint(out, v.pos1);
+            out.push_back('\t');
+            if (v.is_inv) {
+                out.append(var.id.empty() ? std::string(".") : var.id);
+            } else {
+                out.append(var.id);
+                out.push_back('_');
+                append_int(out, ct);
+            }
+            out.push_back('\t');
+            out.append(v.ref1.empty() ? std::string(".") : v.ref1);
+            out.push_back('\t');
+            out.append(v.algn.empty() ? std::string(".") : v.algn);
+            out.push_back('\t');
+            out.append(qual_str);
+            out.push_back('\t');
+            out.append(filt_out);
+            out.push_back('\t');
+
+            bool first_info = true;
+            auto emit_sep = [&]() {
+                if (!first_info) out.push_back(';');
+                first_info = false;
             };
-            typedef map<string, trackinfo> TrackInfo;
-            TrackInfo unique; // Track all alleles
-
-            // Unpack wavefront results and set values for each unique allele
-            for (const auto& [alt0, wfvalue] : varAlleles) {               
-                bool is_inv = wfvalue.second;
-                for (const auto& wfmatch: wfvalue.first) {
-                    const auto& ref = wfmatch.ref;
-                    const auto& aligned = wfmatch.alt;
-                    const auto wfpos = wfmatch.position;
-                    int alt_index=-1,AC=-1,AN = -1;
-                    string AT_ref, AT_alt;
-                    double AF = -1;
-                    if (ref != aligned) {
-                        auto index = [&](const vector<string>& v, const string& allele) {
-                            //auto check = (is_inv ? reverse_complement(allele) : allele); DISABLED
-                            const auto& check = allele;
-                            auto it = find(v.begin(), v.end(), check);
-                            return it == v.end() ? throw std::runtime_error("Unexpected value error for allele (inv="+to_string(is_inv)+ " " +check + ")") : it - v.begin();
-                        };
-                        alt_index = index(var.alt,alt0); // throws error if missing
-                        if (var.info["AC"].size() > alt_index) {
-                            AC = stoi(var.info["AC"].at(alt_index));
-                        }
-                        if (var.info["AF"].size() > alt_index) {
-                            AF = stod(var.info["AF"].at(alt_index));
-                        }
-                        // AT is Number=R: one entry per allele *including* REF at
-                        // index 0, so allele k sits at index k and the ALT that
-                        // produced this record is allele alt_index + 1. AC/AF above
-                        // are Number=A and are correctly indexed by alt_index.
-                        if (var.info["AT"].size() > alt_index + 1) {
-                            AT_ref = var.info["AT"].at(0);
-                            AT_alt = var.info["AT"].at(alt_index + 1);
-                        }
-                        if (var.info["AN"].size() > alt_index) {
-                            AN = stoi(var.info["AN"].at(alt_index));
-                        }
-                    }
-                    const auto relpos = wfpos - var.position;
-
-                	const string wftag = alt0 + ":" + to_string(wfpos) + ":" + ref + "/" + aligned;
-                    auto& u = unique[wftag];
-                    u.pos0 = var.position;
-                    u.ref0 = var.ref;
-                    u.alt0 = alt0;
-                    u.ref1 = ref;
-                    u.algn = aligned;
-                    u.pos1 = wfpos;
-                    u.altidx = alt_index;
-                    u.relpos = relpos;
-                    u.AC = AC;
-                    u.AF = AF;
-                    u.AN = AN;
-                    u.AT_ref = AT_ref;
-                    u.AT_alt = AT_alt;
-                    u.is_inv = is_inv;
+            const bool has_at = (v.at_alt != nullptr && v.at_alt->find_first_not_of(' ') != std::string::npos);
+            for (const auto& slot : info_plan) {
+                switch (slot.kind) {
+                    case InfoSlotKind::STATIC_KV:
+                        if (!slot.static_rendered.empty()) { emit_sep(); out.append(slot.static_rendered); }
+                        break;
+                    case InfoSlotKind::DYN_AC:
+                        if (v.AC > -1) { emit_sep(); out.append("AC="); append_int(out, v.AC); }
+                        else if (!slot.static_rendered.empty()) { emit_sep(); out.append(slot.static_rendered); }
+                        break;
+                    case InfoSlotKind::DYN_AF:
+                        if (v.AF > -1) { emit_sep(); out.append("AF="); out.append(to_string(v.AF)); }
+                        else if (!slot.static_rendered.empty()) { emit_sep(); out.append(slot.static_rendered); }
+                        break;
+                    case InfoSlotKind::DYN_AN:
+                        if (v.AN > -1) { emit_sep(); out.append("AN="); append_int(out, v.AN); }
+                        else if (!slot.static_rendered.empty()) { emit_sep(); out.append(slot.static_rendered); }
+                        break;
+                    case InfoSlotKind::DYN_AT:
+                        if (has_at && at_ref_ptr) { emit_sep(); out.append("AT="); out.append(*at_ref_ptr); out.push_back(','); out.append(*v.at_alt); }
+                        else if (!slot.static_rendered.empty()) { emit_sep(); out.append(slot.static_rendered); }
+                        break;
+                    case InfoSlotKind::DYN_PARSE:
+                        if (!v.is_inv) { emit_sep(); out.append(parseFlag); out.push_back('='); out.append(origin_str); }
+                        else if (!slot.static_rendered.empty()) { emit_sep(); out.append(slot.static_rendered); }
+                        break;
+                    case InfoSlotKind::DYN_TYPE:
+                        emit_sep(); out.append("TYPE="); out.append(TYPE_NAMES[v.type_code]);
+                        break;
+                    case InfoSlotKind::DYN_LEN:
+                        emit_sep(); out.append("LEN="); append_int(out, v.size);
+                        break;
+                    case InfoSlotKind::DYN_INV:
+                        if (v.is_inv) { emit_sep(); out.append("INV=YES"); }
+                        else if (!slot.static_rendered.empty()) { emit_sep(); out.append(slot.static_rendered); }
+                        break;
                 }
             }
-            // Collect genotypes for every allele from the main record. This code is
-            // effectively mirrored in Python in realign.py:
-            RecGenotypes genotypes;
-            auto samples = var.samples;
-            for (const auto& sname: var.sampleNames) {
-                const auto& genotype1 = samples[sname]["GT"].front();
-                vector<string> genotypeStrs = split(genotype1, "|/");
-                Genotypes gts;
-                std::transform(genotypeStrs.begin(), genotypeStrs.end(), std::back_inserter(gts), [](const auto& n){ return (n == "." ? ALLELE_NULL2 : stoi(n)); });
-                genotypes.push_back(gts);
-            }
-            // Now plug in the new indices for listed genotypes
-            for (auto& [_,aln]: unique) {
-                RecGenotypes aln_genotypes = genotypes; // make a copy
-                const auto altidx1 = aln.altidx+1;
-                for (auto &gt: aln_genotypes) {
-                    int i = 0;
-                    for (auto g: gt) {
-                        if (g == altidx1)
-                            gt[i] = 1; // one genotype in play
-                        else
-                            if (g != ALLELE_NULL2) gt[i] = 0;
-                        i++;
-                    }
-                }
-                aln.genotypes = aln_genotypes;
+            if (first_info) out.push_back('.');
+
+            if (!cached_gt_alt1.empty() && v.nullified.empty()) {
+                out.append(cached_gt_alt1);
+            } else {
+                format_sample_gts(flat_gts, sample_offsets, static_cast<int>(v.altidx) + 1, &v.nullified, out);
             }
 
-            // Merge records that describe the exact same variant (in
-            // earlier jargon a 'primitive allele' in a new dict named
-            // variants and adjust AC, AF and genotypes:
-            TrackInfo track_variants;
-            for (const auto& [_,v] : unique) {
-                const auto& ref = v.ref1;
-                const auto& aligned = v.algn;
-                if (ref != aligned) {
-                    auto ntag = to_string(v.pos1) + ":" + ref + "/" + aligned + "_" + to_string(v.is_inv) + "_"+ v.AT_alt; 
-                    if (track_variants.count(ntag)>0 && track_variants[ntag].AN == v.AN) { // this variant already exists
-                        track_variants[ntag].AC += v.AC;
-                        // Check AN number is equal so we can compute AF by addition
-                        //assert(track_variants[ntag].AN == v.AN);
-                        track_variants[ntag].AF += v.AF;
-                    }
-                    else {
-                        track_variants[ntag] = v;
-                    }
-                }
-            }
-            unique.clear();
-            // The following section updates the INFO TYPE and INV field:
-            // Adjust TYPE field to set snp/mnp/ins/del
-            for (auto& [_,v] : track_variants) {
-                auto ref_len = v.ref1.length();
-                auto aln_len = v.algn.length();
-                string type;
-                auto size = -99;
-                if (aln_len < ref_len) {
-                    type = "del";
-                    size = ref_len - aln_len;
-                }
-                else if (aln_len > ref_len) {
-                    type = "ins";
-                    size = aln_len - ref_len;
-                }
-                else if (aln_len == ref_len) {
-                    if (ref_len == 1)
-                        type = "snp";
-                    else
-                        type = "mnp";
-                    size = aln_len;
-                }
-
-                v.type = type;
-                v.size = size;
-                v.origin = var.sequenceName+":"+to_string(var.position);
-            }
-            // Here we correct for deletions - overlapping cals for SNP and MNP get nullified.
-            for (const auto& [_,v]: track_variants) {
-                if (v.type == "del") {
-                    auto del_ref_len = v.ref1.length();
-                    auto del_aln_len = v.algn.length();
-                    auto del_pos1 = v.pos1;
-                    auto del_size = v.size;
-                    auto del_start_pos = del_pos1 + del_aln_len;
-                    // Make a range from the start of the deletion to the end
-                    auto check_range = make_tuple(del_start_pos, del_start_pos + del_size);
-                    auto check_samples = v.genotypes;
-                    for (auto [key2,var2]: track_variants) {
-                        if (var2.type == "snp" || var2.type == "mnp") {
-                            // for alignment check all SNPs/MNPs
-                            auto pos1 = var2.pos1;
-                            auto pos2 = pos1 + var2.size;
-                            auto overlap = [] (unsigned int pos,tuple<unsigned int, unsigned int> range) {
-                                auto start = get<0>(range);
-                                auto end = get<1>(range);
-                                return (pos >= start && pos < end);
-                            };
-                            if (overlap(pos1,check_range) || overlap(pos2,check_range)) {
-                                // only the haplotypes that carry the deletion: the sample's
-                                // other haplotype keeps its call
-                                int i = 0;
-                                for (auto &sample2: var2.genotypes) {
-                                    const auto& del_sample = check_samples[i];
-                                    for (size_t j = 0; j < sample2.size() && j < del_sample.size(); ++j) {
-                                        if (del_sample[j] == 1) {
-                                            sample2[j] = ALLELE_NULL2;
-                                        }
-                                    }
-                                    i++;
-                                }
-
-                            }
-                            track_variants[key2] = var2;
-                        }
-                    }
-                }
-            }
-            // The following section outputs all tracked alleles one by one:
-            int ct = 0;
-            for (const auto& [_,v]: track_variants) {
-                ct++;
-                Variant newvar(variantFile);
-                newvar.sequenceName = var.sequenceName;
-                newvar.position = v.pos1;
-
-                // inversions are not realigned anymore, so they can't generate multiple entries
-                newvar.id = v.is_inv ? var.id : var.id + "_" + to_string(ct);
-                
-                newvar.ref = v.ref1;
-                newvar.alt.push_back(v.algn);
-                newvar.quality = var.quality;
-                newvar.info = var.info;
-                newvar.infoOrderedKeys = var.infoOrderedKeys;
-
-                vector<string> TYPE{ v.type };
-                if (v.AC > -1) {
-                    newvar.info["AC"] = vector<string>{ to_string(v.AC) };
-                }
-                if (v.AF > -1) {
-                    newvar.info["AF"] = vector<string>{ to_string(v.AF) };
-                }
-                if (v.AN > -1) {
-                    newvar.info["AN"] = vector<string>{ to_string(v.AN) };
-                }
-                if (v.AT_alt.find_first_not_of(' ') != std::string::npos) {
-                    newvar.info["AT"] = vector<string>{ v.AT_ref, v.AT_alt };
-                }
-
-                // Inversions are not decomposed anymore, so there is no need to specify the ORIGIN
-                if (!v.is_inv) {
-                    vector<string> ORIGIN{ v.origin };
-                    newvar.info[parseFlag] = ORIGIN;
-                }
-                newvar.info["TYPE"] = TYPE;
-                newvar.info["LEN"] = vector<string>{to_string(v.size)};
-
-                // Emit INV=YES if the variant is an inversion
-                if (v.is_inv) {
-                    newvar.info["INV"] = vector<string>{"YES"};
-                }
-
-                // set the output order of the new INFO fields:
-                newvar.infoOrderedKeys.push_back("ORIGIN");
-                newvar.infoOrderedKeys.push_back("LEN");
-                newvar.infoOrderedKeys.push_back("INV");
-                newvar.infoOrderedKeys.push_back("TYPE");
-                // newvar.format = var.format;
-                // newvar.sampleNames = var.sampleNames;
-                // newvar.outputSampleNames = var.outputSampleNames;
-                // newvar.samples = v.genotypeStrs;
-
-                // Instead of using above format output we now simply print genotypes
-                out.precision(2);
-                out << newvar;
-                out << "\tGT";
-                for (const auto& gts: v.genotypes) {
-                    out << "\t";
-                    int idx = 0;
-                    for (auto gt : gts) {
-                        out << (gt == ALLELE_NULL2 ? "." : to_string(gt));
-                        if (idx < gts.size()-1) out << "|";
-                        idx++;
-                    }
-                }
-                out << endl;
+            if (direct_stream && out.size() >= (1ULL << 20)) {
+                std::fwrite(out.data(), 1, out.size(), direct_stream);
+                out.clear();
             }
         }
-        else {
-            // Legacy path: not reachable from the CLI (nextGen is always on) and
-            // NOT compatible with the ordered parallel driver, since reduceAlleles
-            // writes to cout directly. Kept only so the call site still compiles.
-            var.reduceAlleles(
-                varAlleles,
-                variantFile,
-                var,
-                parseFlag,
-                keepInfo,
-                keepGeno,
-                debug);
+        if (direct_stream && !out.empty()) {
+            std::fwrite(out.data(), 1, out.size(), direct_stream);
+            out.clear();
         }
-        return true;
-    }; // end process_record lambda
+    };
 
-    // ---- Record-level parallel driver ----
-    // Records are independent, but parsing mutates the shared file stream, so we
-    // read a batch serially, decompose the expensive (realigned) records in the
-    // batch concurrently (one thread per record; each WFA alignment runs
-    // single-threaded), then emit results in input order. This scales ~linearly
-    // with cores, unlike WFA-internal threading which plateaus around 2-3x. Peak
-    // memory grows with the number of threads (each big alignment needs ~0.7GB).
-    const int nthreads = max(1, thread_count);
-    const size_t batch_size = (size_t)nthreads * 8;
+    // ---- Record-level sliding-window parallel driver ----
+    // Pass-through records skip Variant::parse/operator<< completely. Non-trivial records
+    // are collected into a sliding window, sorted longest-first (LPT) so tail alleles
+    // start immediately without stalling on small 8*N barriers, decomposed using per-thread
+    // cached WfaThreadCache aligners/sketches, and emitted in exact input order.
+    const size_t target_decomposed = static_cast<size_t>(max(64, nthreads * 16));
+    const size_t max_window_lines = 4096;
+    const size_t max_window_bytes = 16ULL * 1024ULL * 1024ULL;
+
+    struct WindowLine {
+        std::string raw;
+        int task_idx = -1; // -1 = pass-through
+    };
+    struct WorkTask {
+        size_t line_idx;
+        size_t work_est;
+    };
 
     bool eof = false;
     while (!eof) {
-        vector<WfaVariant> batch;
-        batch.reserve(batch_size);
-        for (size_t i = 0; i < batch_size; ++i) {
-            WfaVariant v(variantFile);
-            if (!variantFile.getNextVariant(v)) { eof = true; break; }
-            batch.push_back(std::move(v));
-        }
-        if (batch.empty()) break;
+        std::vector<WindowLine> window;
+        std::vector<WorkTask> tasks;
+        window.reserve(256);
+        size_t window_bytes = 0;
 
-        vector<string> outputs(batch.size());
-        vector<string> errors(batch.size());
-        vector<char> decomposed(batch.size(), 0); // 1 = realigned (output pre-rendered), 0 = pass-through
-
-        #pragma omp parallel for schedule(dynamic, 1) num_threads(nthreads)
-        for (size_t i = 0; i < batch.size(); ++i) {
-            // Exceptions must not escape an OpenMP region; capture and report
-            // serially after the parallel loop.
-            try {
-                ostringstream oss;
-                if (process_record(batch[i], oss)) {
-                    decomposed[i] = 1;
-                    outputs[i] = oss.str();
-                }
-            } catch (const std::exception& e) {
-                errors[i] = e.what();
-            }
+        if (has_first_data_line) {
+            window_bytes += line.size();
+            WindowLine wl;
+            wl.raw = std::move(line);
+            has_first_data_line = false;
+            window.push_back(std::move(wl));
         }
 
-        // Emit in input order. Pass-through records are rendered here, straight to
-        // cout, so cout's float precision carries across records exactly as in the
-        // original serial code; a realigned record carries its own precision(2)
-        // and then bumps cout to precision(2) for the records that follow it.
-        for (size_t i = 0; i < batch.size(); ++i) {
-            if (!errors[i].empty()) {
-                cerr << "vcfwave: error decomposing record: " << errors[i] << endl;
+        auto classify_line = [&](size_t idx) {
+            const std::string& raw = window[idx].raw;
+            const char* base = raw.data();
+            const char* end = base + raw.size();
+            const char* t0 = find_byte(base, end, '\t');
+            const char* t1 = (t0 < end) ? find_byte(t0 + 1, end, '\t') : end;
+            const char* t2 = (t1 < end) ? find_byte(t1 + 1, end, '\t') : end;
+            const char* t3 = (t2 < end) ? find_byte(t2 + 1, end, '\t') : end;
+            const char* t4 = (t3 < end) ? find_byte(t3 + 1, end, '\t') : end;
+            if (t3 >= end) {
+                cerr << "broken VCF record (less than 7 fields)" << endl
+                     << "Input line: " << raw << endl;
                 exit(1);
             }
-            if (decomposed[i]) {
-                cout << outputs[i];
-                if (!outputs[i].empty()) cout.precision(2);
+            size_t ref_len = static_cast<size_t>(t3 - (t2 + 1));
+            size_t max_alt_len = 0;
+            size_t n_alts = 0;
+            const char* ap = t3 + 1;
+            while (ap <= t4) {
+                const char* comma = find_byte(ap, t4, ',');
+                size_t alen = static_cast<size_t>(comma - ap);
+                if (alen > max_alt_len) max_alt_len = alen;
+                ++n_alts;
+                if (comma == t4) break;
+                ap = comma + 1;
+            }
+            bool pass_through =
+                (maxLength && max_alt_len > static_cast<size_t>(maxLength)) ||
+                max_alt_len == 1 ||
+                (n_alts == 1 && (ref_len == 1 || (maxLength && ref_len > static_cast<size_t>(maxLength))));
+            if (!pass_through) {
+                window[idx].task_idx = static_cast<int>(tasks.size());
+                tasks.push_back(WorkTask{idx, ref_len * max_alt_len});
+            }
+        };
+
+        if (nthreads == 1) {
+            while (window.empty()) {
+                std::string next;
+                if (!reader.next_line(next)) {
+                    eof = true;
+                    break;
+                }
+                if (!next.empty()) {
+                    window.push_back(WindowLine{std::move(next), -1});
+                    break;
+                }
+            }
+            if (window.empty()) break;
+            classify_line(0);
+            if (window[0].task_idx >= 0) {
+                writer.flush();
+                std::string single_out;
+                try {
+                    process_line(window[0].raw, single_out, &thread_caches[0], stdout);
+                } catch (const std::exception& e) {
+                    cerr << "vcfwave: error decomposing record: " << e.what() << endl;
+                    return 1;
+                }
             } else {
-                cout << batch[i] << endl;
+                writer.write(window[0].raw);
+                writer.put_char('\n');
+            }
+        } else {
+            if (!window.empty()) classify_line(0);
+
+            while (tasks.size() < target_decomposed && window.size() < max_window_lines && window_bytes < max_window_bytes) {
+                std::string next;
+                if (!reader.next_line(next)) {
+                    eof = true;
+                    break;
+                }
+                if (next.empty()) continue;
+                window_bytes += next.size();
+                size_t idx = window.size();
+                window.push_back(WindowLine{std::move(next), -1});
+                classify_line(idx);
+            }
+
+            if (window.empty()) break;
+
+            std::vector<std::string> task_outputs(tasks.size());
+            std::vector<std::string> task_errors(tasks.size());
+
+            if (!tasks.empty()) {
+                // Longest-processing-time-first order for dynamic scheduling
+                std::vector<size_t> order(tasks.size());
+                for (size_t i = 0; i < tasks.size(); ++i) order[i] = i;
+                std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+                    return tasks[a].work_est > tasks[b].work_est;
+                });
+
+                #pragma omp parallel for schedule(dynamic, 1) num_threads(nthreads)
+                for (size_t oi = 0; oi < order.size(); ++oi) {
+                    size_t ti = order[oi];
+                    int tid = 0;
+                    #ifdef _OPENMP
+                    tid = omp_get_thread_num();
+                    #endif
+                    WfaThreadCache* cache = (tid >= 0 && tid < nthreads) ? &thread_caches[tid] : nullptr;
+                    try {
+                        process_line(window[tasks[ti].line_idx].raw, task_outputs[ti], cache, nullptr);
+                    } catch (const std::exception& e) {
+                        task_errors[ti] = e.what();
+                    }
+                }
+            }
+
+            for (size_t i = 0; i < window.size(); ++i) {
+                int ti = window[i].task_idx;
+                if (ti >= 0) {
+                    if (!task_errors[ti].empty()) {
+                        cerr << "vcfwave: error decomposing record: " << task_errors[ti] << endl;
+                        return 1;
+                    }
+                    writer.write(task_outputs[ti]);
+                } else {
+                    writer.write(window[i].raw);
+                    writer.put_char('\n');
+                }
             }
         }
 
-        if (!quiet && file_size >= 0) {
-            off_t pos = variantFile.file_pos();
+        if (!quiet && file_size > 0) {
+            off_t pos = reader.approx_pos();
             if (pos >= 0) {
-                amount = (double)pos/(double)file_size;
-                if (amount > prev_amount+0.003) {
+                amount = static_cast<double>(pos) / static_cast<double>(file_size);
+                if (amount > prev_amount + 0.003) {
                     prev_amount = amount;
-                    print_progress(amount*100, start);
+                    print_progress(amount * 100, start);
                 }
             }
         }
     }
+
+    writer.flush();
+    if (gz_fp) gzclose(gz_fp);
+    if (close_raw && raw_fp) std::fclose(raw_fp);
 
     if (!quiet) cerr << endl;
 

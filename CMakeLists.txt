@@ -36,6 +36,7 @@ cmake_dependent_option(BUILD_STATIC_LIBS "Build static libraries" OFF "NOT BUILD
 cmake_dependent_option(BUILD_POSITION_INDEPENDENT_CODE "Build position-independent code" OFF "BUILD_STATIC_LIBS" ON)
 option(BUILD_DOC "Build documentation" ON)
 option(OPENMP "Enable OpenMP" ON) # disabling does not work because of vcfwave
+option(ENABLE_AVX2 "Enable AVX2 SIMD instructions on x86_64 builds" OFF)
 option(PROFILING "Enable profiling" OFF)
 option(GPROF "Enable gprof profiling" OFF)
 option(ASAN "Use address sanitiser" OFF)
@@ -110,6 +111,16 @@ if ((${CMAKE_BUILD_TYPE} MATCHES Release) OR (${CMAKE_BUILD_TYPE} MATCHES RelWit
   set (CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${EXTRA_FLAGS}")
   set (CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${EXTRA_FLAGS}")
 endif ()
+
+if (ENABLE_AVX2)
+  if (CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+    message(STATUS "Enabling AVX2 (-mavx2) for vcflib and WFA2-lib")
+    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -mavx2")
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -mavx2")
+  else()
+    message(WARNING "ENABLE_AVX2=ON requested on non-x86_64 host (${CMAKE_SYSTEM_PROCESSOR}); ignoring -mavx2")
+  endif()
+endif()
 
 if (${CMAKE_BUILD_TYPE} MATCHES "Debug")
   set (CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${EXTRA_FLAGS}")
