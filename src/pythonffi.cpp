@@ -65,7 +65,16 @@ PYBIND11_MODULE(pyvcflib, m)
 
   py::class_<WfaVariant, Variant>(m, "WfaVariant", "WFA VCF record")
       .def(py::init<VariantCallFile &>() )
-      .def("wfa_parsedAlternates", &WfaVariant::wfa_parsedAlternates);
+      // pybind11 ignores C++ default arguments, so bind the arguments Python callers pass and leave
+      // out the trailing WfaThreadCache, which is internal to vcfwave
+      .def("wfa_parsedAlternates",
+           [](WfaVariant& self, bool includePreviousBaseForIndels, bool useMNPs, bool useEntropy,
+              string flankingRefLeft, string flankingRefRight, wavefront_aligner_attr_t* wfaParams,
+              int invKmerLen, int invMinLen, int threads, bool debug) {
+             return self.wfa_parsedAlternates(includePreviousBaseForIndels, useMNPs, useEntropy,
+                                              flankingRefLeft, flankingRefRight, wfaParams,
+                                              invKmerLen, invMinLen, threads, debug);
+           });
 
   py::class_<VariantCallFile>(m, "VariantCallFile", "VCF file")
       .def(py::init())
