@@ -48,14 +48,20 @@ inline void reverse_complement(const char *seq, char *ret, int len) {
  **/
 inline void calc_hashes_(const char *seq, const uint64_t &len,
                          const uint64_t &k, hash_t *&hashes, int numhashes) {
-    char reverse[k + 1];
-    char rhash[16];
     char fhash[16];
+    if (numhashes <= 0 || k == 0 || k > len) return;
+    int bad = 0;
+    for (uint64_t j = 0; j < k; ++j) {
+        bad += valid_dna[static_cast<unsigned char>(seq[j]) & 0x7f];
+    }
     for (int i = 0; i < numhashes; ++i) {
-        if (canonical(seq + i, k)) {
+        if (i > 0) {
+            bad -= valid_dna[static_cast<unsigned char>(seq[i - 1]) & 0x7f];
+            bad += valid_dna[static_cast<unsigned char>(seq[i + k - 1]) & 0x7f];
+        }
+        if (bad == 0) {
             MurmurHash3_x64_128(seq + i, k, 42, &fhash);
             hashes[i] = *((hash_t*)fhash);
-            //std::cerr << "hashes[" << i << "] = " << hashes[i] << std::endl;
         } else {
             hashes[i] = std::numeric_limits<hash_t>::max();
         }
@@ -87,14 +93,41 @@ std::vector<hash_t> hash_sequence(const char* seq,
                                   const uint64_t& k,
                                   const uint64_t& sketch_size) {
     std::vector<hash_t> hashes = calc_hashes(seq, len, k);
-    std::sort(hashes.begin(), hashes.end());
+    if (hashes.size() >= 1024) {
+        // 4-pass 8-bit LSB radix sort on uint32_t (identical order to std::sort, O(N))
+        const size_t n = hashes.size();
+        std::vector<hash_t> tmp(n);
+        hash_t* src = hashes.data();
+        hash_t* dst = tmp.data();
+        for (int pass = 0; pass < 4; ++pass) {
+            const int shift = pass * 8;
+            size_t counts[256] = {0};
+            for (size_t i = 0; i < n; ++i) {
+                ++counts[(src[i] >> shift) & 0xffu];
+            }
+            size_t offsets[256];
+            size_t sum = 0;
+            for (int b = 0; b < 256; ++b) {
+                offsets[b] = sum;
+                sum += counts[b];
+            }
+            for (size_t i = 0; i < n; ++i) {
+                uint32_t v = src[i];
+                dst[offsets[(v >> shift) & 0xffu]++] = v;
+            }
+            std::swap(src, dst);
+        }
+        // After 4 swaps, src == hashes.data()
+    } else {
+        std::sort(hashes.begin(), hashes.end());
+    }
     if (hashes.size() > sketch_size) {
         hashes.erase(hashes.begin()+sketch_size, hashes.end());
     }
     // we remove non-canonical hashes which sort last
-    if (hashes.back() == std::numeric_limits<hash_t>::max()) {
-        hashes.erase(std::find(hashes.begin(), hashes.end(),
-                               std::numeric_limits<hash_t>::max()),
+    if (!hashes.empty() && hashes.back() == std::numeric_limits<hash_t>::max()) {
+        hashes.erase(std::lower_bound(hashes.begin(), hashes.end(),
+                                      std::numeric_limits<hash_t>::max()),
                      hashes.end());
     }
     return hashes;

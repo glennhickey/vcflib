@@ -169,7 +169,8 @@ map<string, pair<vector<VariantAllele>,bool> > WfaVariant::wfa_parsedAlternates(
     int invKmerLen,
     int invMinLen,
     int threads,
-    bool debug) {
+    bool debug,
+    WfaThreadCache* cache) {
 
     // return type is a hash of allele containing a list of variants and a
     // boolean value signifying an inversion of the variant
@@ -194,17 +195,37 @@ map<string, pair<vector<VariantAllele>,bool> > WfaVariant::wfa_parsedAlternates(
 
     const string& reference_M = ref;
 
-    std::vector<rkmh::hash_t> ref_sketch_fwd;
-    std::vector<rkmh::hash_t> ref_sketch_rev;
-    if (invKmerLen && ref.size() >= invKmerLen
-        && ref.size() >= invMinLen) {
-        ref_sketch_fwd = rkmh::hash_sequence(
-            ref.c_str(), ref.size(), invKmerLen, ref.size()-invKmerLen+1);
-        string fer = reverse_complement(ref);
-        ref_sketch_rev = rkmh::hash_sequence(
-            fer.c_str(), fer.size(), invKmerLen, fer.size()-invKmerLen+1);
+    std::vector<rkmh::hash_t> local_sketch_fwd;
+    std::vector<rkmh::hash_t> local_sketch_rev;
+    const std::vector<rkmh::hash_t>* ref_sketch_fwd_ptr = &local_sketch_fwd;
+    const std::vector<rkmh::hash_t>* ref_sketch_rev_ptr = &local_sketch_rev;
 
+    if (invKmerLen && ref.size() >= static_cast<size_t>(invKmerLen)
+        && ref.size() >= static_cast<size_t>(invMinLen)) {
+        if (cache && cache->last_inv_kmer == invKmerLen && cache->last_inv_min == invMinLen
+            && cache->last_ref == ref) {
+            ref_sketch_fwd_ptr = &cache->ref_sketch_fwd;
+            ref_sketch_rev_ptr = &cache->ref_sketch_rev;
+        } else {
+            local_sketch_fwd = rkmh::hash_sequence(
+                ref.c_str(), ref.size(), invKmerLen, ref.size() - invKmerLen + 1);
+            string fer = reverse_complement(ref);
+            local_sketch_rev = rkmh::hash_sequence(
+                fer.c_str(), fer.size(), invKmerLen, fer.size() - invKmerLen + 1);
+            if (cache) {
+                cache->last_ref = ref;
+                cache->last_inv_kmer = invKmerLen;
+                cache->last_inv_min = invMinLen;
+                cache->ref_sketch_fwd = std::move(local_sketch_fwd);
+                cache->ref_sketch_rev = std::move(local_sketch_rev);
+                ref_sketch_fwd_ptr = &cache->ref_sketch_fwd;
+                ref_sketch_rev_ptr = &cache->ref_sketch_rev;
+            }
+        }
     }
+
+    const std::vector<rkmh::hash_t>& ref_sketch_fwd = *ref_sketch_fwd_ptr;
+    const std::vector<rkmh::hash_t>& ref_sketch_rev = *ref_sketch_rev_ptr;
 
     /*
     for (auto a: alt) { // iterate ALT strings
@@ -267,34 +288,45 @@ map<string, pair<vector<VariantAllele>,bool> > WfaVariant::wfa_parsedAlternates(
             aligner.alignEnd2End(reference_M.c_str(), reference_M.size(), alternateQuery_M.c_str(), alternateQuery_M.size());
             cigar = aligner.getAlignmentCigar();
             */
-            auto wfp = *wfaParams;
-            size_t max_len = max(reference_M.size(), alternateQuery_M.size());
-            if (max_len > 1000) {
-                wfp.memory_mode = wavefront_memory_ultralow;
+            const size_t max_len = max(reference_M.size(), alternateQuery_M.size());
+            const bool use_ultralow = (max_len > 1000);
+            wavefront_aligner_t* wf_aligner = nullptr;
+            bool owns_aligner = true;
+            if (cache) {
+                wavefront_aligner_t*& slot = use_ultralow ? cache->aligner_ultralow : cache->aligner_high;
+                if (slot == nullptr || cache->cached_threads != threads) {
+                    if (slot) wavefront_aligner_delete(slot);
+                    auto wfp = *wfaParams;
+                    wfp.memory_mode = use_ultralow ? wavefront_memory_ultralow : wavefront_memory_high;
+                    slot = wavefront_aligner_new(&wfp);
+                    wavefront_aligner_set_max_num_threads(slot, threads);
+                    wavefront_aligner_set_heuristic_none(slot);
+                    wavefront_aligner_set_alignment_end_to_end(slot);
+                    cache->cached_threads = threads;
+                }
+                wf_aligner = slot;
+                owns_aligner = false;
             } else {
-                wfp.memory_mode = wavefront_memory_high;
+                auto wfp = *wfaParams;
+                wfp.memory_mode = use_ultralow ? wavefront_memory_ultralow : wavefront_memory_high;
+                wf_aligner = wavefront_aligner_new(&wfp);
+                wavefront_aligner_set_max_num_threads(wf_aligner, threads);
+                wavefront_aligner_set_heuristic_none(wf_aligner);
+                wavefront_aligner_set_alignment_end_to_end(wf_aligner);
             }
-            auto wf_aligner = wavefront_aligner_new(&wfp);
-
-            wavefront_aligner_set_max_num_threads(wf_aligner,threads);
-            wavefront_aligner_set_heuristic_none(wf_aligner);
-            wavefront_aligner_set_alignment_end_to_end(wf_aligner);
             wavefront_align(wf_aligner,
                             reference_M.c_str(), reference_M.size(),
                             alternateQuery_M.c_str(), alternateQuery_M.size());
-            //cerr << "WFA_input\t" << ">
-            /*
-            cigar_print_pretty(stderr,
-            reference_M.c_str(), reference_M.size(),
-            alternateQuery_M.c_str(), alternateQuery_M.size(),
-            &wf_aligner->cigar,wf_aligner->mm_allocator);
-            */
-            // Fetch CIGAR
             char* buffer = wf_aligner->cigar->operations + wf_aligner->cigar->begin_offset;
             int buf_len = wf_aligner->cigar->end_offset - wf_aligner->cigar->begin_offset;
-            // Create string and return
-            cigar = std::string(buffer,buf_len);
-            wavefront_aligner_delete(wf_aligner);
+            cigar = std::string(buffer, buf_len);
+            if (owns_aligner) {
+                wavefront_aligner_delete(wf_aligner);
+            } else if (wf_aligner->align_status.memory_used > (8ULL << 20)) {
+                wavefront_aligner_t*& slot = use_ultralow ? cache->aligner_ultralow : cache->aligner_high;
+                wavefront_aligner_delete(slot);
+                slot = nullptr;
+            }
             if (cigar == "") {
                 if (debug) {
                     cerr << "ERROR: stopped WF because there is no CIGAR!" << endl;
