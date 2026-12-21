@@ -16,8 +16,401 @@
 #include "join.h"
 #include "rkmh.hpp"
 
+#include <algorithm>
+#include <climits>
+#include <cmath>
+#include <cstring>
+
 
 namespace vcflib {
+
+namespace {
+
+constexpr int ANCHOR_K = 31;
+constexpr size_t ANCHOR_MIN_MEM = 150;
+constexpr uint64_t ANCHOR_KEY_MASK = (1ULL << 62) - 1;
+constexpr uint64_t ANCHOR_SAMPLE_MASK = 7ULL; // 1/8 shift-invariant FracMinHash sampling
+
+inline int base2bit(char c) {
+    switch (c) {
+        case 'A': case 'a': return 0;
+        case 'C': case 'c': return 1;
+        case 'G': case 'g': return 2;
+        case 'T': case 't': return 3;
+        default: return -1;
+    }
+}
+
+inline uint64_t mix64(uint64_t x) {
+    x *= 0x9e3779b97f4a7c15ULL;
+    x ^= x >> 30;
+    return x;
+}
+
+void build_ref_anchor_index(const std::string& ref, RefAnchorIndex& idx) {
+    if (idx.ref_key == ref && !idx.table.empty()) return;
+    idx.ref_key = ref;
+    const size_t rlen = ref.size();
+    const size_t approx_items = std::max<size_t>(16, (rlen / 8) + 1);
+    size_t cap = 64;
+    while (cap < approx_items * 2) cap <<= 1;
+    idx.table.assign(cap, RefAnchorEntry{0, -1});
+    idx.mask = static_cast<uint64_t>(cap - 1);
+
+    uint64_t key = 0;
+    int valid = 0;
+    for (size_t i = 0; i < rlen; ++i) {
+        int b = base2bit(ref[i]);
+        if (b < 0) {
+            valid = 0;
+            key = 0;
+            continue;
+        }
+        key = ((key << 2) | static_cast<uint64_t>(b)) & ANCHOR_KEY_MASK;
+        if (++valid >= ANCHOR_K) {
+            const uint64_t h = mix64(key);
+            if ((h & ANCHOR_SAMPLE_MASK) != 0) continue;
+            const size_t pos = i + 1 - ANCHOR_K;
+            size_t slot = static_cast<size_t>((h >> 3) & idx.mask);
+            while (true) {
+                RefAnchorEntry& e = idx.table[slot];
+                if (e.pos == -1) {
+                    e.key = key;
+                    e.pos = static_cast<int32_t>(pos);
+                    break;
+                }
+                if (e.key == key) {
+                    e.pos = -2; // duplicate in REF
+                    break;
+                }
+                slot = (slot + 1) & static_cast<size_t>(idx.mask);
+            }
+        }
+    }
+}
+
+inline int32_t lookup_ref_anchor(const RefAnchorIndex& idx, uint64_t key, uint64_t h) {
+    size_t slot = static_cast<size_t>((h >> 3) & idx.mask);
+    while (true) {
+        const RefAnchorEntry& e = idx.table[slot];
+        if (e.pos == -1) return -1;
+        if (e.key == key) return e.pos; // >= 0 if unique, -2 if duplicate
+        slot = (slot + 1) & static_cast<size_t>(idx.mask);
+    }
+}
+
+struct AnchorSplit {
+    size_t r_split;
+    size_t a_split;
+};
+
+void find_unique_mem_splits(
+    const std::string& ref,
+    const std::string& alt,
+    RefAnchorIndex& idx,
+    std::vector<AnchorSplit>& splits)
+{
+    splits.clear();
+    if (idx.table.empty() || alt.size() < ANCHOR_MIN_MEM || ref.size() < ANCHOR_MIN_MEM) return;
+
+    auto& hits = idx.hits;
+    hits.clear();
+    hits.reserve(std::min(ref.size(), alt.size()) / 16);
+
+    uint64_t key = 0;
+    int valid = 0;
+    for (size_t j = 0; j < alt.size(); ++j) {
+        int b = base2bit(alt[j]);
+        if (b < 0) {
+            valid = 0;
+            key = 0;
+            continue;
+        }
+        key = ((key << 2) | static_cast<uint64_t>(b)) & ANCHOR_KEY_MASK;
+        if (++valid >= ANCHOR_K) {
+            const uint64_t h = mix64(key);
+            if ((h & ANCHOR_SAMPLE_MASK) == 0) {
+                int32_t rpos = lookup_ref_anchor(idx, key, h);
+                if (rpos >= 0) {
+                    hits.push_back(AnchorHit{key, static_cast<uint32_t>(rpos), static_cast<uint32_t>(j + 1 - ANCHOR_K)});
+                }
+            }
+        }
+    }
+    if (hits.empty()) return;
+
+    // Filter out k-mers that occur >= 2 times in ALT
+    std::sort(hits.begin(), hits.end(), [](const AnchorHit& a, const AnchorHit& b) {
+        return a.key < b.key;
+    });
+    size_t write_idx = 0;
+    for (size_t i = 0; i < hits.size(); ) {
+        size_t j = i + 1;
+        while (j < hits.size() && hits[j].key == hits[i].key) ++j;
+        if (j - i == 1) {
+            hits[write_idx++] = hits[i];
+        }
+        i = j;
+    }
+    hits.resize(write_idx);
+    if (hits.empty()) return;
+
+    // Sort by ref pos ascending, then compute LIS on alt pos
+    std::sort(hits.begin(), hits.end(), [](const AnchorHit& a, const AnchorHit& b) {
+        return (a.rpos != b.rpos) ? (a.rpos < b.rpos) : (a.apos < b.apos);
+    });
+
+    const size_t nh = hits.size();
+    auto& tails = idx.tails;
+    auto& tail_idx = idx.tail_idx;
+    auto& prev = idx.prev;
+    tails.clear();
+    tail_idx.clear();
+    prev.assign(nh, -1);
+    tails.reserve(nh);
+    tail_idx.reserve(nh);
+
+    for (size_t i = 0; i < nh; ++i) {
+        uint32_t ap = hits[i].apos;
+        auto it = std::lower_bound(tails.begin(), tails.end(), ap);
+        size_t pos = static_cast<size_t>(it - tails.begin());
+        if (pos == tails.size()) {
+            tails.push_back(ap);
+            tail_idx.push_back(i);
+        } else {
+            *it = ap;
+            tail_idx[pos] = i;
+        }
+        if (pos > 0) prev[i] = static_cast<ssize_t>(tail_idx[pos - 1]);
+    }
+
+    auto& chain = idx.chain;
+    chain.clear();
+    for (ssize_t cur = static_cast<ssize_t>(tail_idx.back()); cur != -1; cur = prev[cur]) {
+        chain.push_back(static_cast<size_t>(cur));
+    }
+    std::reverse(chain.begin(), chain.end());
+
+    // Extend non-overlapping MEMs >= ANCHOR_MIN_MEM and split at midpoints
+    size_t last_r = 0;
+    size_t last_a = 0;
+    for (size_t ci : chain) {
+        const size_t rp = hits[ci].rpos;
+        const size_t ap = hits[ci].apos;
+        if (rp < last_r || ap < last_a) continue;
+
+        size_t l = 0;
+        while (rp - l > last_r && ap - l > last_a && ref[rp - l - 1] == alt[ap - l - 1]) {
+            ++l;
+        }
+        size_t r = ANCHOR_K;
+        while (rp + r < ref.size() && ap + r < alt.size() && ref[rp + r] == alt[ap + r]) {
+            ++r;
+        }
+        const size_t len = l + r;
+        if (len >= ANCHOR_MIN_MEM) {
+            const size_t rs = rp - l;
+            const size_t as = ap - l;
+            const size_t mid = len / 2;
+            splits.push_back(AnchorSplit{rs + mid, as + mid});
+            last_r = rs + len;
+            last_a = as + len;
+        }
+    }
+}
+
+inline void append_cigar_run(std::vector<std::pair<int, char>>& cigarData, int len, char op) {
+    if (len <= 0) return;
+    if (!cigarData.empty() && cigarData.back().second == op) {
+        cigarData.back().first += len;
+    } else {
+        cigarData.emplace_back(len, op);
+    }
+}
+
+inline void append_unpacked_cigar(std::vector<std::pair<int, char>>& cigarData, const char* ops, size_t n) {
+    size_t i = 0;
+    while (i < n) {
+        char op = ops[i];
+        size_t j = i + 1;
+        while (j < n && ops[j] == op) ++j;
+        append_cigar_run(cigarData, static_cast<int>(j - i), op);
+        i = j;
+    }
+}
+
+inline wavefront_aligner_t* init_wfa_aligner(const wavefront_aligner_attr_t* wfaParams,
+                                             bool use_ultralow,
+                                             int threads) {
+    auto wfp = *wfaParams;
+    wfp.memory_mode = use_ultralow ? wavefront_memory_ultralow : wavefront_memory_high;
+    wavefront_aligner_t* wf_aligner = wavefront_aligner_new(&wfp);
+    wavefront_aligner_set_max_num_threads(wf_aligner, threads);
+    wavefront_aligner_set_heuristic_none(wf_aligner);
+    wavefront_aligner_set_alignment_end_to_end(wf_aligner);
+    wavefront_aligner_set_max_memory(wf_aligner, 8ULL << 20, 128ULL << 20);
+    return wf_aligner;
+}
+
+void align_interval_exact(
+    const char* pat, size_t pat_len,
+    const char* qry, size_t qry_len,
+    bool trim_suffix,
+    wavefront_aligner_attr_t* wfaParams,
+    const HirschbergPenalties& hb_pen,
+    int threads,
+    WfaThreadCache* cache,
+    std::vector<std::pair<int, char>>& cigarData,
+    std::vector<char>& hb_buf)
+{
+    if (pat_len == 0 && qry_len == 0) return;
+    if (pat_len == 0) {
+        append_cigar_run(cigarData, static_cast<int>(qry_len), 'I');
+        return;
+    }
+    if (qry_len == 0) {
+        append_cigar_run(cigarData, static_cast<int>(pat_len), 'D');
+        return;
+    }
+
+    // Trim shared prefix keeping 1 anchor base (algebraically preserves exact WFA front extension)
+    size_t prefix_match = 0;
+    {
+        const size_t min_len = std::min(pat_len, qry_len);
+        while (prefix_match < min_len && pat[prefix_match] == qry[prefix_match]) {
+            ++prefix_match;
+        }
+    }
+    const size_t trim_front = (prefix_match > 1) ? (prefix_match - 1) : 0;
+    pat += trim_front;
+    pat_len -= trim_front;
+    qry += trim_front;
+    qry_len -= trim_front;
+
+    // Inside anchored intervals, trim shared suffix keeping 1 base.
+    // On unanchored/tail intervals, keep a provably safe gap_affine_2p cushion.
+    size_t keep_back = 0;
+    if (trim_suffix) {
+        keep_back = 1;
+    } else if (wfaParams && wfaParams->distance_metric == gap_affine_2p &&
+               hb_pen.match_orig == 0 && hb_pen.E1 > 0 && hb_pen.E2 > 0 &&
+               hb_pen.O1 >= 0 && hb_pen.O2 >= 0) {
+        keep_back = std::max<size_t>(
+            128,
+            static_cast<size_t>(std::max(hb_pen.O1, hb_pen.O2) / std::min(hb_pen.E1, hb_pen.E2)) + 32);
+    }
+    size_t trim_back = 0;
+    const size_t min_rem = std::min(pat_len, qry_len);
+    if (keep_back > 0 && min_rem > keep_back) {
+        size_t suffix_match = 0;
+        while (suffix_match + 1 < min_rem &&
+               pat[pat_len - 1 - suffix_match] == qry[qry_len - 1 - suffix_match]) {
+            ++suffix_match;
+        }
+        if (suffix_match > keep_back) {
+            trim_back = suffix_match - keep_back;
+            pat_len -= trim_back;
+            qry_len -= trim_back;
+        }
+    }
+
+    if (trim_front > 0) {
+        append_cigar_run(cigarData, static_cast<int>(trim_front), 'M');
+    }
+
+    const size_t n_min = std::min(pat_len, qry_len);
+    const size_t m_max = std::max(pat_len, qry_len);
+    const size_t diff  = m_max - n_min;
+
+    auto run_hirschberg = [&]() {
+        hb_buf.clear();
+        HirschbergWorkspace local_ws;
+        HirschbergWorkspace& ws = cache ? cache->hb_ws : local_ws;
+        hirschberg_affine2p(pat, pat_len, qry, qry_len, hb_pen, ws, hb_buf);
+        append_unpacked_cigar(cigarData, hb_buf.data(), hb_buf.size());
+    };
+
+    if (n_min == 0) {
+        if (pat_len > 0) append_cigar_run(cigarData, static_cast<int>(pat_len), 'D');
+        if (qry_len > 0) append_cigar_run(cigarData, static_cast<int>(qry_len), 'I');
+    } else {
+        const uint64_t min_gap_score = static_cast<uint64_t>(diff) * static_cast<uint64_t>(hb_pen.E2);
+        const bool is_affine2p_long = (m_max > 2048 && wfaParams && wfaParams->distance_metric == gap_affine_2p);
+        if (is_affine2p_long &&
+            16ULL * min_gap_score * min_gap_score >= static_cast<uint64_t>(n_min) * static_cast<uint64_t>(m_max)) {
+            // Asymmetric long interval where WFA2 O(s^2) >= SIMD Hirschberg O(n*m)
+            run_hirschberg();
+        } else {
+            const bool use_ultralow = (m_max > 4000);
+            wavefront_aligner_t* wf_aligner = nullptr;
+            bool owns_aligner = true;
+            if (cache) {
+                wavefront_aligner_t*& slot = use_ultralow ? cache->aligner_ultralow : cache->aligner_high;
+                if (slot == nullptr || cache->cached_threads != threads) {
+                    if (slot) wavefront_aligner_delete(slot);
+                    slot = init_wfa_aligner(wfaParams, use_ultralow, threads);
+                    cache->cached_threads = threads;
+                }
+                wf_aligner = slot;
+                owns_aligner = false;
+            } else {
+                wf_aligner = init_wfa_aligner(wfaParams, use_ultralow, threads);
+            }
+
+            if (is_affine2p_long) {
+                const double prod = static_cast<double>(n_min) * static_cast<double>(m_max);
+                const int min_steps = use_ultralow ? 1000 : 1800;
+                const int step_cap = std::max(min_steps, static_cast<int>(std::min<double>(1e8, 0.35 * std::sqrt(prod))));
+                wavefront_aligner_set_max_alignment_steps(wf_aligner, step_cap);
+            } else {
+                wavefront_aligner_set_max_alignment_steps(wf_aligner, INT_MAX);
+            }
+
+            const int status = wavefront_align(wf_aligner, pat, static_cast<int>(pat_len), qry, static_cast<int>(qry_len));
+            if (status == WF_STATUS_ALG_COMPLETED) {
+                const char* buffer = wf_aligner->cigar->operations + wf_aligner->cigar->begin_offset;
+                const size_t buf_len = static_cast<size_t>(wf_aligner->cigar->end_offset - wf_aligner->cigar->begin_offset);
+                if (buf_len == 0) {
+                    if (owns_aligner) wavefront_aligner_delete(wf_aligner);
+                    run_hirschberg();
+                } else {
+                    append_unpacked_cigar(cigarData, buffer, buf_len);
+                    if (owns_aligner) {
+                        wavefront_aligner_delete(wf_aligner);
+                    } else if (wf_aligner->align_status.memory_used > (8ULL << 20)) {
+                        wavefront_aligner_t*& slot = use_ultralow ? cache->aligner_ultralow : cache->aligner_high;
+                        wavefront_aligner_delete(slot);
+                        slot = nullptr;
+                    }
+                }
+            } else {
+                // Keep cached slot on WF_STATUS_MAX_STEPS_REACHED when within 8 MiB; reclaim immediately on OOM/other error
+                const bool keep_slot = (!owns_aligner &&
+                                        status == WF_STATUS_MAX_STEPS_REACHED &&
+                                        wf_aligner->align_status.memory_used <= (8ULL << 20));
+                if (owns_aligner) {
+                    wavefront_aligner_delete(wf_aligner);
+                } else if (!keep_slot) {
+                    wavefront_aligner_t*& slot = use_ultralow ? cache->aligner_ultralow : cache->aligner_high;
+                    wavefront_aligner_delete(slot);
+                    slot = nullptr;
+                }
+                if (wfaParams && wfaParams->distance_metric == gap_affine_2p) {
+                    run_hirschberg();
+                } else {
+                    std::cerr << "vcfwave: WFA alignment failed with status " << status << "\n";
+                    std::exit(1);
+                }
+            }
+        }
+    }
+
+    if (trim_back > 0) {
+        append_cigar_run(cigarData, static_cast<int>(trim_back), 'M');
+    }
+}
+
+} // namespace
 
 // Give the pure indel v an anchor base from its neighbour q, which comes before it
 // (take_anchor_from_prev) or after it (take_anchor_from_next).  Whatever v takes from q
@@ -200,18 +593,18 @@ map<string, pair<vector<VariantAllele>,bool> > WfaVariant::wfa_parsedAlternates(
     const std::vector<rkmh::hash_t>* ref_sketch_fwd_ptr = &local_sketch_fwd;
     const std::vector<rkmh::hash_t>* ref_sketch_rev_ptr = &local_sketch_rev;
 
-    if (invKmerLen && ref.size() >= static_cast<size_t>(invKmerLen)
-        && ref.size() >= static_cast<size_t>(invMinLen)) {
+    if (invKmerLen && ref.size() >= (size_t)invKmerLen
+        && ref.size() >= (size_t)invMinLen) {
         if (cache && cache->last_inv_kmer == invKmerLen && cache->last_inv_min == invMinLen
             && cache->last_ref == ref) {
             ref_sketch_fwd_ptr = &cache->ref_sketch_fwd;
             ref_sketch_rev_ptr = &cache->ref_sketch_rev;
         } else {
             local_sketch_fwd = rkmh::hash_sequence(
-                ref.c_str(), ref.size(), invKmerLen, ref.size() - invKmerLen + 1);
+                ref.c_str(), ref.size(), invKmerLen, ref.size()-invKmerLen+1);
             string fer = reverse_complement(ref);
             local_sketch_rev = rkmh::hash_sequence(
-                fer.c_str(), fer.size(), invKmerLen, fer.size() - invKmerLen + 1);
+                fer.c_str(), fer.size(), invKmerLen, fer.size()-invKmerLen+1);
             if (cache) {
                 cache->last_ref = ref;
                 cache->last_inv_kmer = invKmerLen;
@@ -227,19 +620,38 @@ map<string, pair<vector<VariantAllele>,bool> > WfaVariant::wfa_parsedAlternates(
     const std::vector<rkmh::hash_t>& ref_sketch_fwd = *ref_sketch_fwd_ptr;
     const std::vector<rkmh::hash_t>& ref_sketch_rev = *ref_sketch_rev_ptr;
 
-    /*
-    for (auto a: alt) { // iterate ALT strings
-        // unsigned int referencePos;
-        string& alternate = a;
-        variantAlleles[alternate]; // create the slot
+    HirschbergPenalties hb_pen;
+    if (wfaParams && wfaParams->distance_metric == gap_affine_2p) {
+        hb_pen.init(
+            wfaParams->affine2p_penalties.match,
+            wfaParams->affine2p_penalties.mismatch,
+            wfaParams->affine2p_penalties.gap_opening1,
+            wfaParams->affine2p_penalties.gap_extension1,
+            wfaParams->affine2p_penalties.gap_opening2,
+            wfaParams->affine2p_penalties.gap_extension2);
     }
-    */
+
+    bool need_anchor_index = false;
+    if (reference_M.size() >= 1024) {
+        const size_t min_alt = (reference_M.size() >= 4096) ? 512 : 4096;
+        for (const auto& a : alt) {
+            if (a.size() >= min_alt) {
+                need_anchor_index = true;
+                break;
+            }
+        }
+    }
+    RefAnchorIndex local_anchor_idx;
+    if (need_anchor_index) {
+        RefAnchorIndex& aidx = cache ? cache->anchor_index : local_anchor_idx;
+        build_ref_anchor_index(reference_M, aidx);
+    }
+    RefAnchorIndex& active_anchor_idx = cache ? cache->anchor_index : local_anchor_idx;
+    std::vector<AnchorSplit> anchor_splits;
+    std::vector<char> hb_buf;
 
 // #pragma omp parallel for
     for (const auto& alternate: alt) { // iterate ALT strings
-        //for (uint64_t idx = 0; idx < alt.size(); ++idx) {
-        //auto& a = alt[idx];
-        // unsigned int referencePos;
         pair<vector<VariantAllele>, bool>& _v = variantAlleles[alternate];
         bool is_inv = false;
         // get the alt/ref mapping in inversion space
@@ -254,20 +666,9 @@ map<string, pair<vector<VariantAllele>,bool> > WfaVariant::wfa_parsedAlternates(
             if (rkmh::compare(alt_sketch, ref_sketch_fwd, invKmerLen)
                 > rkmh::compare(alt_sketch, ref_sketch_rev, invKmerLen)) {
                 is_inv = true;
-                /* DISABLED
-                // flip the alt
-                string alternate_rev = reverse_complement(alternate);
-                // cout << "alt: " << alternate_rev << endl;
-                alternate = alternate_rev;
-                */
             }
             variantAlleles[alternate]; // create slot
             variantAlleles[alternate].second = is_inv;
-            /*
-            cerr << "comparing "
-                 << " vs ref fwd " << rkmh::compare(alt_sketch, ref_sketch_fwd, invKmerLen)
-                 << " vs rev " << rkmh::compare(alt_sketch, ref_sketch_rev, invKmerLen) << endl;
-            */
         }
 
         if (is_inv) {
@@ -279,72 +680,43 @@ map<string, pair<vector<VariantAllele>,bool> > WfaVariant::wfa_parsedAlternates(
             string cigar;
             vector<pair<int, char> > cigarData;
 
-            /*
-            * WFA2-lib
-            */
-            /*
-            // the C++ WFA2-lib interface is not yet stable due to heuristic mode initialization issues
-            WFAlignerGapAffine2Pieces aligner(19,39,3,81,1,WFAligner::Alignment,WFAligner::MemoryHigh);
-            aligner.alignEnd2End(reference_M.c_str(), reference_M.size(), alternateQuery_M.c_str(), alternateQuery_M.size());
-            cigar = aligner.getAlignmentCigar();
-            */
-            const size_t max_len = max(reference_M.size(), alternateQuery_M.size());
-            const bool use_ultralow = (max_len > 1000);
-            wavefront_aligner_t* wf_aligner = nullptr;
-            bool owns_aligner = true;
-            if (cache) {
-                wavefront_aligner_t*& slot = use_ultralow ? cache->aligner_ultralow : cache->aligner_high;
-                if (slot == nullptr || cache->cached_threads != threads) {
-                    if (slot) wavefront_aligner_delete(slot);
-                    auto wfp = *wfaParams;
-                    wfp.memory_mode = use_ultralow ? wavefront_memory_ultralow : wavefront_memory_high;
-                    slot = wavefront_aligner_new(&wfp);
-                    wavefront_aligner_set_max_num_threads(slot, threads);
-                    wavefront_aligner_set_heuristic_none(slot);
-                    wavefront_aligner_set_alignment_end_to_end(slot);
-                    cache->cached_threads = threads;
-                }
-                wf_aligner = slot;
-                owns_aligner = false;
+            if (need_anchor_index &&
+                ((reference_M.size() >= 4096 && alternateQuery_M.size() >= 512) ||
+                 (reference_M.size() >= 1024 && alternateQuery_M.size() >= 4096))) {
+                find_unique_mem_splits(reference_M, alternateQuery_M, active_anchor_idx, anchor_splits);
             } else {
-                auto wfp = *wfaParams;
-                wfp.memory_mode = use_ultralow ? wavefront_memory_ultralow : wavefront_memory_high;
-                wf_aligner = wavefront_aligner_new(&wfp);
-                wavefront_aligner_set_max_num_threads(wf_aligner, threads);
-                wavefront_aligner_set_heuristic_none(wf_aligner);
-                wavefront_aligner_set_alignment_end_to_end(wf_aligner);
+                anchor_splits.clear();
             }
-            wavefront_align(wf_aligner,
-                            reference_M.c_str(), reference_M.size(),
-                            alternateQuery_M.c_str(), alternateQuery_M.size());
-            char* buffer = wf_aligner->cigar->operations + wf_aligner->cigar->begin_offset;
-            int buf_len = wf_aligner->cigar->end_offset - wf_aligner->cigar->begin_offset;
-            cigar = std::string(buffer, buf_len);
-            if (owns_aligner) {
-                wavefront_aligner_delete(wf_aligner);
-            } else if (wf_aligner->align_status.memory_used > (8ULL << 20)) {
-                wavefront_aligner_t*& slot = use_ultralow ? cache->aligner_ultralow : cache->aligner_high;
-                wavefront_aligner_delete(slot);
-                slot = nullptr;
-            }
-            if (cigar == "") {
-                if (debug) {
-                    cerr << "ERROR: stopped WF because there is no CIGAR!" << endl;
-                }
-                cerr << ">fail.pattern" << endl
-                    << reference_M << endl
-                    << ">fail.query" << endl
-                    << alternateQuery_M << endl;
-                variantAlleles[alt.front()].first.push_back(VariantAllele(ref, alt.front(), position));
-                exit(1);
-            }
-            cigarData = splitUnpackedCigar(cigar);
 
-            if (debug)
-                cerr << "biWF= " << position << ":" << cigar << "/" << joinCigar(cigarData) << ":" << reference_M << "," << alternateQuery_M << endl;
+            if (anchor_splits.empty()) {
+                align_interval_exact(
+                    reference_M.c_str(), reference_M.size(),
+                    alternateQuery_M.c_str(), alternateQuery_M.size(),
+                    false, wfaParams, hb_pen, threads, cache, cigarData, hb_buf);
+            } else {
+                size_t prev_r = 0;
+                size_t prev_a = 0;
+                for (const auto& sp : anchor_splits) {
+                    align_interval_exact(
+                        reference_M.c_str() + prev_r, sp.r_split - prev_r,
+                        alternateQuery_M.c_str() + prev_a, sp.a_split - prev_a,
+                        true, wfaParams, hb_pen, threads, cache, cigarData, hb_buf);
+                    prev_r = sp.r_split;
+                    prev_a = sp.a_split;
+                }
+                align_interval_exact(
+                    reference_M.c_str() + prev_r, reference_M.size() - prev_r,
+                    alternateQuery_M.c_str() + prev_a, alternateQuery_M.size() - prev_a,
+                    false, wfaParams, hb_pen, threads, cache, cigarData, hb_buf);
+            }
+
+            if (debug) {
+                cigar = joinCigar(cigarData);
+                cerr << "biWF= " << position << ":" << cigar << ":" << reference_M << "," << alternateQuery_M << endl;
+            }
 
             if (cigarData.size() == 0) {
-                cerr << "Algorithm error: CIGAR <" << cigar << "> is empty for "
+                cerr << "Algorithm error: CIGAR is empty for "
                     << "ref " << reference_M << ","
                     << "allele " << alternateQuery_M << endl;
 

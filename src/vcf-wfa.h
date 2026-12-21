@@ -11,21 +11,65 @@
 
 #include <string>
 #include <vector>
+#include <cstdint>
+#include <sys/types.h>
 #include <wavefront/wfa.hpp>
-#include "rkmh.hpp"
+#include "hirschberg-affine2p.hpp"
 
 namespace vcflib {
+
+struct RefAnchorEntry {
+    uint64_t key = 0;
+    int32_t pos = -1; // -1 = empty, -2 = duplicate, >= 0 = unique 0-based position in REF
+};
+
+struct AnchorHit {
+    uint64_t key;
+    uint32_t rpos;
+    uint32_t apos;
+};
+
+struct RefAnchorIndex {
+    std::string ref_key;
+    std::vector<RefAnchorEntry> table;
+    uint64_t mask = 0;
+    std::vector<AnchorHit> hits;
+    std::vector<uint32_t> tails;
+    std::vector<size_t> tail_idx;
+    std::vector<ssize_t> prev;
+    std::vector<size_t> chain;
+
+    void clear() {
+        ref_key.clear();
+        table.clear();
+        table.shrink_to_fit();
+        mask = 0;
+        hits.clear();
+        hits.shrink_to_fit();
+        tails.clear();
+        tails.shrink_to_fit();
+        tail_idx.clear();
+        tail_idx.shrink_to_fit();
+        prev.clear();
+        prev.shrink_to_fit();
+        chain.clear();
+        chain.shrink_to_fit();
+    }
+};
 
 struct WfaThreadCache {
     wavefront_aligner_t* aligner_high = nullptr;
     wavefront_aligner_t* aligner_ultralow = nullptr;
-    int cached_threads = 0;
+    int cached_threads = -1;
 
     std::string last_ref;
     int last_inv_kmer = -1;
     int last_inv_min = -1;
-    std::vector<rkmh::hash_t> ref_sketch_fwd;
-    std::vector<rkmh::hash_t> ref_sketch_rev;
+    std::vector<uint32_t> ref_sketch_fwd;
+    std::vector<uint32_t> ref_sketch_rev;
+
+    RefAnchorIndex anchor_index;
+    HirschbergWorkspace hb_ws;
 
     ~WfaThreadCache() {
         if (aligner_high) wavefront_aligner_delete(aligner_high);
