@@ -210,8 +210,44 @@ was not called as polymorphic.
             std::string_view fmt(tabs[7] + 1, static_cast<size_t>(tabs[8] - (tabs[7] + 1)));
             int gt_idx = find_gt_index(fmt, cached_fmt, cached_gt_idx);
             if (gt_idx == 0 && fmt.size() == 2) {
-                // Fast GT-only single-pass byte loop (no per-sample memchr calls)
+                // SIMD + scalar single-pass GT-only loop (no per-sample memchr calls)
                 const char* p = tabs[8] + 1;
+                if (n_alts >= 1 && GT_BLOCK_SAMPLES > 0) {
+                    const size_t stride = GT_BLOCK_SAMPLES * 4;
+                    while (p + stride < end) {
+                        uint32_t ones = 0;
+                        if (!simd_try_gt_01(p, ones)) {
+                            // Parse one sample up to '\t' (or end), then re-enter SIMD loop
+                            bool is_missing = false, has_digits = false, sample_has_data = false, in_trailing = false;
+                            uint64_t val = 0;
+                            auto flush_one = [&]() {
+                                if (!is_missing && has_digits) {
+                                    sample_has_data = true;
+                                    ++an;
+                                    if (val >= 1 && val <= static_cast<uint64_t>(n_alts)) ++ac[val - 1];
+                                }
+                                is_missing = false; has_digits = false; val = 0;
+                            };
+                            while (p < end) {
+                                const unsigned char ch = static_cast<unsigned char>(*p++);
+                                if (ch == '\t') break;
+                                if (!in_trailing) {
+                                    if (ch == '|' || ch == '/') flush_one();
+                                    else if (ch == ':') { flush_one(); in_trailing = true; }
+                                    else if (ch == '.') is_missing = true;
+                                    else if (ch >= '0' && ch <= '9') { val = val * 10 + (ch - '0'); has_digits = true; }
+                                }
+                            }
+                            if (!in_trailing) flush_one();
+                            if (sample_has_data) ++ns;
+                            continue;
+                        }
+                        an += GT_BLOCK_SAMPLES * 2;
+                        ns += GT_BLOCK_SAMPLES;
+                        ac[0] += ones;
+                        p += stride;
+                    }
+                }
                 bool is_missing = false;
                 bool has_digits = false;
                 bool sample_has_data = false;

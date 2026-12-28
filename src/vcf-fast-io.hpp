@@ -9,9 +9,77 @@
 #include <vector>
 #include <zlib.h>
 
+#if defined(__AVX2__)
+#include <immintrin.h>
+#elif defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
 namespace vcflib::fastio {
 
 inline constexpr size_t IO_BUF_SIZE = 256 * 1024;
+
+#if (!defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__) && defined(__AVX2__)
+inline constexpr size_t GT_BLOCK_SAMPLES = 8;
+inline bool simd_try_gt_01(const char* p, uint32_t& ones_count) noexcept {
+    const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
+    const __m256i v_mask = _mm256_set1_epi32(static_cast<int>(0xFFFEFFFEu));
+    const __m256i v_pat  = _mm256_set1_epi32(static_cast<int>(0x09307C30u));
+    if (_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_and_si256(v, v_mask), v_pat)) != -1) return false;
+    const __m256i v_one = _mm256_set1_epi8('1');
+    ones_count = static_cast<uint32_t>(__builtin_popcount(
+        static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, v_one)))));
+    return true;
+}
+#elif (!defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__) && defined(__ARM_NEON)
+inline constexpr size_t GT_BLOCK_SAMPLES = 4;
+inline bool simd_try_gt_01(const char* p, uint32_t& ones_count) noexcept {
+    const uint8x16_t v = vld1q_u8(reinterpret_cast<const uint8_t*>(p));
+    const uint8x16_t masked = vandq_u8(v, vreinterpretq_u8_u32(vdupq_n_u32(0xFFFEFFFEu)));
+    const uint8x16_t eq = vceqq_u8(masked, vreinterpretq_u8_u32(vdupq_n_u32(0x09307C30u)));
+    if (vminvq_u8(eq) == 0) return false;
+    const uint8x16_t ones = vandq_u8(v, vreinterpretq_u8_u32(vdupq_n_u32(0x00010001u)));
+    ones_count = static_cast<uint32_t>(vaddvq_u8(ones));
+    return true;
+}
+#else
+inline constexpr size_t GT_BLOCK_SAMPLES = 0;
+inline bool simd_try_gt_01(const char*, uint32_t&) noexcept { return false; }
+#endif
+
+inline size_t simd_lcs(const char* a_end, const char* b_end, size_t max_len) noexcept {
+    size_t i = 0;
+#if defined(__AVX2__)
+    for (; i + 32 <= max_len; i += 32) {
+        const __m256i va = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a_end - i - 32));
+        const __m256i vb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b_end - i - 32));
+        const uint32_t diff = ~static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(va, vb)));
+        if (diff != 0) return i + static_cast<size_t>(__builtin_clz(diff));
+    }
+#elif defined(__ARM_NEON)
+    for (; i + 16 <= max_len; i += 16) {
+        const uint8x16_t va = vld1q_u8(reinterpret_cast<const uint8_t*>(a_end - i - 16));
+        const uint8x16_t vb = vld1q_u8(reinterpret_cast<const uint8_t*>(b_end - i - 16));
+        const uint8x16_t eq = vceqq_u8(va, vb);
+        if (vminvq_u8(eq) == 0) {
+            const uint8x8_t nib = vshrn_n_u16(vreinterpretq_u16_u8(vmvnq_u8(eq)), 4);
+            const uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(nib), 0);
+            return i + static_cast<size_t>(__builtin_clzll(mask) >> 2);
+        }
+    }
+#endif
+#if !defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    for (; i + 8 <= max_len; i += 8) {
+        uint64_t wa, wb;
+        std::memcpy(&wa, a_end - i - 8, 8);
+        std::memcpy(&wb, b_end - i - 8, 8);
+        const uint64_t diff = wa ^ wb;
+        if (diff != 0) return i + static_cast<size_t>(__builtin_clzll(diff) >> 3);
+    }
+#endif
+    while (i < max_len && a_end[-1 - static_cast<ptrdiff_t>(i)] == b_end[-1 - static_cast<ptrdiff_t>(i)]) ++i;
+    return i;
+}
 
 inline const char* find_byte(const char* p, const char* end, char ch) noexcept {
     const void* res = std::memchr(p, static_cast<unsigned char>(ch), static_cast<size_t>(end - p));

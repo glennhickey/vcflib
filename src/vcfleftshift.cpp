@@ -215,8 +215,48 @@ static bool parseRecord(string&& line, Record& rec, std::string& cached_fmt, int
     if (gtIndex < 0) return true;
 
     if (gtIndex == 0 && fmt.size() == 2) {
-        // Fast GT-only single-pass byte loop (no per-sample memchr calls)
+        // SIMD + scalar single-pass GT-only loop (no per-sample memchr calls)
         int s_idx = 0;
+        const char* p = t8 + 1;
+        if (GT_BLOCK_SAMPLES > 0) {
+            const size_t stride = GT_BLOCK_SAMPLES * 4;
+            while (p + stride < end) {
+                uint32_t ones = 0;
+                if (simd_try_gt_01(p, ones)) {
+                    if (ones != 0) {
+                        for (size_t h = 0; h < GT_BLOCK_SAMPLES * 2; ++h) {
+                            if (p[h * 2] == '1') {
+                                rec.calls.emplace_back(s_idx * 2 + static_cast<int>(h), 1);
+                            }
+                        }
+                    }
+                    s_idx += static_cast<int>(GT_BLOCK_SAMPLES);
+                    p += stride;
+                    continue;
+                }
+                // Parse one sample up to '\t' (or end), then re-enter SIMD loop
+                int h = 0, allele = 0;
+                bool valid = true, has_digits = false, in_trailing = false;
+                auto flush_one = [&]() {
+                    if (h <= 1 && valid && has_digits && allele > 0) {
+                        rec.calls.emplace_back(s_idx * 2 + h, allele);
+                    }
+                    ++h; allele = 0; valid = false; has_digits = false;
+                };
+                while (p < end) {
+                    const unsigned char ch = static_cast<unsigned char>(*p++);
+                    if (ch == '\t') break;
+                    if (!in_trailing) {
+                        if (ch == '|' || ch == '/') { flush_one(); valid = true; }
+                        else if (ch == ':') { flush_one(); in_trailing = true; }
+                        else if (ch >= '0' && ch <= '9') { allele = allele * 10 + (ch - '0'); has_digits = true; }
+                        else { valid = false; }
+                    }
+                }
+                if (!in_trailing) flush_one();
+                ++s_idx;
+            }
+        }
         int h = 0;
         int allele = 0;
         bool valid = true;
@@ -231,7 +271,7 @@ static bool parseRecord(string&& line, Record& rec, std::string& cached_fmt, int
             valid = false;
             has_digits = false;
         };
-        for (const char* p = t8 + 1; p < end; ++p) {
+        for (; p < end; ++p) {
             const unsigned char ch = static_cast<unsigned char>(*p);
             if (ch == '\t') {
                 if (!in_trailing) flush_hap();
@@ -314,8 +354,8 @@ static int64_t alleleEnd(const Record& rec, int allele) {
     const string& r = rec.ref;
     if (allele < 1 || allele > (int)rec.alts.size()) return rec.pos + (int64_t)r.size() - 1;
     const string& a = rec.alts[allele - 1];
-    size_t i = 0;
-    while (i + 1 < r.size() && i + 1 < a.size() && r[r.size() - 1 - i] == a[a.size() - 1 - i]) ++i;
+    const size_t lim = std::min(r.size(), a.size());
+    const size_t i = (lim > 1) ? simd_lcs(r.data() + r.size(), a.data() + a.size(), lim - 1) : 0;
     return rec.pos + (int64_t)(r.size() - i) - 1;
 }
 
