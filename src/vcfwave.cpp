@@ -44,7 +44,8 @@ using namespace vcflib::fastio;
 
 namespace {
 
-// Parse cols 0..7 via Variant::parse(head, false) and extract flat GT calls directly from cols 8+.
+// Parse cols 0..7 directly into WfaVariant (skipping redundant Variant::alleles and altAlleleIndexes copies)
+// and extract flat GT calls directly from cols 8+ with SIMD diploid 0/1 fast path.
 bool parse_decomposed_record(const std::string& line,
                              WfaVariant& var,
                              size_t expected_samples,
@@ -67,8 +68,97 @@ bool parse_decomposed_record(const std::string& line,
         cur = t + 1;
     }
 
-    std::string head(base, static_cast<size_t>(tabs[7] - base));
-    var.parse(head, false);
+    if (n_tabs < 6) {
+        cerr << "broken VCF record (less than 7 fields)" << endl
+             << "Input line: " << line << endl;
+        exit(1);
+    }
+
+    var.infoOrderedKeys.clear();
+    var.info.clear();
+    var.infoFlags.clear();
+    var.format.clear();
+    var.alt.clear();
+    var.alleles.clear();
+    var.altAlleleIndexes.clear();
+
+    var.sequenceName.assign(base, static_cast<size_t>(tabs[0] - base));
+    {
+        const char* p = tabs[0] + 1;
+        const char* pe = tabs[1];
+        long long v = 0;
+        bool ok = (p < pe);
+        for (const char* d = p; d < pe; ++d) {
+            if (*d < '0' || *d > '9') { ok = false; break; }
+            v = v * 10 + (*d - '0');
+        }
+        if (!ok) {
+            std::string ptmp(p, static_cast<size_t>(pe - p));
+            char* pend = nullptr;
+            v = std::strtoll(ptmp.c_str(), &pend, 10);
+        }
+        var.position = v;
+    }
+    var.id.assign(tabs[1] + 1, static_cast<size_t>(tabs[2] - (tabs[1] + 1)));
+    var.ref.assign(tabs[2] + 1, static_cast<size_t>(tabs[3] - (tabs[2] + 1)));
+    {
+        const char* ap = tabs[3] + 1;
+        const char* aend = tabs[4];
+        while (ap < aend) {
+            const char* comma = find_byte(ap, aend, ',');
+            if (comma > ap) var.alt.emplace_back(ap, static_cast<size_t>(comma - ap));
+            if (comma == aend) break;
+            ap = comma + 1;
+        }
+    }
+    {
+        const char* qp = tabs[4] + 1;
+        const size_t qlen = static_cast<size_t>(tabs[5] - qp);
+        var.quality = 0;
+        if (qlen > 0 && !(qlen == 1 && qp[0] == '.')) {
+            std::string qtmp(qp, qlen);
+            char* qend = nullptr;
+            double qv = std::strtod(qtmp.c_str(), &qend);
+            if (qend != qtmp.c_str() && *qend == '\0') var.quality = qv;
+            else convert(qtmp, var.quality);
+        }
+    }
+    var.filter.assign(tabs[5] + 1, static_cast<size_t>(tabs[6] - (tabs[5] + 1)));
+
+    if (n_tabs >= 7) {
+        const char* ip = tabs[6] + 1;
+        const char* iend = tabs[7];
+        while (ip < iend) {
+            const char* semi = find_byte(ip, iend, ';');
+            if (semi > ip) {
+                std::string_view tok(ip, static_cast<size_t>(semi - ip));
+                if (tok != ".") {
+                    const char* eq = find_byte(ip, semi, '=');
+                    if (eq == semi || (eq > ip && eq + 1 == semi)) {
+                        std::string key(ip, static_cast<size_t>(eq - ip));
+                        var.infoFlags[key] = true;
+                        var.infoOrderedKeys.push_back(std::move(key));
+                    } else if (eq > ip) {
+                        const char* eq2 = find_byte(eq + 1, semi, '=');
+                        if (eq2 == semi) {
+                            std::string key(ip, static_cast<size_t>(eq - ip));
+                            auto& vec = var.info[key];
+                            const char* vp = eq + 1;
+                            while (vp < semi) {
+                                const char* comma = find_byte(vp, semi, ',');
+                                if (comma > vp) vec.emplace_back(vp, static_cast<size_t>(comma - vp));
+                                if (comma == semi) break;
+                                vp = comma + 1;
+                            }
+                            var.infoOrderedKeys.push_back(std::move(key));
+                        }
+                    }
+                }
+            }
+            if (semi == iend) break;
+            ip = semi + 1;
+        }
+    }
 
     flat_gts.clear();
     sample_gt_offsets.clear();
@@ -82,7 +172,18 @@ bool parse_decomposed_record(const std::string& line,
 
         const char* sp = tabs[8] + 1;
         size_t s_count = 0;
+        const bool gt_only = (gt_idx == 0 && fmt.size() == 2);
         while (sp <= end) {
+            if (gt_only && sp + 4 < end &&
+                ((static_cast<unsigned char>(sp[0]) & 0xFEu) == '0') && sp[1] == '|' &&
+                ((static_cast<unsigned char>(sp[2]) & 0xFEu) == '0') && sp[3] == '\t') {
+                sample_gt_offsets.push_back(static_cast<uint32_t>(flat_gts.size()));
+                flat_gts.push_back(sp[0] - '0');
+                flat_gts.push_back(sp[2] - '0');
+                ++s_count;
+                sp += 4;
+                continue;
+            }
             const char* s_end = find_byte(sp, end, '\t');
             sample_gt_offsets.push_back(static_cast<uint32_t>(flat_gts.size()));
             const char* gt_p = sp;
@@ -93,9 +194,7 @@ bool parse_decomposed_record(const std::string& line,
                 else gt_p = c + 1;
             }
             if (has_gt) {
-                const char* gt_end = (gt_idx == 0 && fmt.size() == 2 && find_byte(gt_p, s_end, ':') == s_end)
-                    ? s_end
-                    : find_byte(gt_p, s_end, ':');
+                const char* gt_end = find_byte(gt_p, s_end, ':');
                 const char* p = gt_p;
                 while (p <= gt_end) {
                     const char* sep = p;
@@ -209,25 +308,26 @@ void build_info_plan(const WfaVariant& var, const std::string& parseFlag, std::v
     }
 }
 
-void format_sample_gts(const std::vector<int>& flat_gts,
-                       const std::vector<uint32_t>& sample_offsets,
-                       int altidx1,
-                       const std::vector<uint8_t>* nullified,
-                       std::string& out) {
-    out.append("\tGT");
-    const bool has_null = (nullified != nullptr && !nullified->empty());
+void build_base_gt_template(const std::vector<int>& flat_gts,
+                            const std::vector<uint32_t>& sample_offsets,
+                            std::string& base_gt,
+                            std::vector<uint32_t>& hap_char_off) {
+    base_gt.clear();
+    base_gt.reserve(4 + sample_offsets.size() * 4);
+    base_gt.append("\tGT");
+    hap_char_off.clear();
+    hap_char_off.reserve(flat_gts.size());
     for (size_t s = 0; s + 1 < sample_offsets.size(); ++s) {
-        out.push_back('\t');
+        base_gt.push_back('\t');
         const uint32_t b = sample_offsets[s];
         const uint32_t e = sample_offsets[s + 1];
         for (uint32_t h = b; h < e; ++h) {
-            if (h > b) out.push_back('|');
-            const int g = flat_gts[h];
-            if (g == ALLELE_NULL2 || (has_null && (*nullified)[h])) out.push_back('.');
-            else out.push_back((g == altidx1) ? '1' : '0');
+            if (h > b) base_gt.push_back('|');
+            hap_char_off.push_back(static_cast<uint32_t>(base_gt.size()));
+            base_gt.push_back(flat_gts[h] == ALLELE_NULL2 ? '.' : '0');
         }
     }
-    out.push_back('\n');
+    base_gt.push_back('\n');
 }
 
 } // namespace
@@ -567,7 +667,7 @@ int main(int argc, char** argv) {
             int size = -99;
             bool is_inv = false;
             TrackType type_code = TT_SNP;
-            std::vector<uint8_t> nullified; // empty unless overlapped by a deletion
+            std::vector<uint32_t> nullified_haps; // empty unless overlapped by a deletion
         };
 
         auto ac_it = var.info.find("AC");
@@ -700,15 +800,19 @@ int main(int argc, char** argv) {
             }
         }
 
-        if (!dels.empty() && !snps_by_pos.empty()) {
-            // Index haplotypes carrying each input ALT once
-            std::vector<std::vector<uint32_t>> haps_for_alt(var.alt.size() + 1);
+        std::vector<std::vector<uint32_t>> haps_for_alt;
+        const bool need_haps = !track_variants.empty() &&
+                               (var.alt.size() > 1 || (!dels.empty() && !snps_by_pos.empty()));
+        if (need_haps) {
+            haps_for_alt.resize(var.alt.size() + 1);
             for (size_t h = 0; h < flat_gts.size(); ++h) {
                 int g = flat_gts[h];
                 if (g > 0 && static_cast<size_t>(g) < haps_for_alt.size()) {
                     haps_for_alt[static_cast<size_t>(g)].push_back(static_cast<uint32_t>(h));
                 }
             }
+        }
+        if (!dels.empty() && !snps_by_pos.empty()) {
             std::sort(snps_by_pos.begin(), snps_by_pos.end(),
                       [](const auto& a, const auto& b) { return a.first < b.first; });
 
@@ -728,12 +832,7 @@ int main(int argc, char** argv) {
                     const bool ov = (pos1 >= del_start_pos && pos1 < del_end_pos) ||
                                     (pos2 >= del_start_pos && pos2 < del_end_pos);
                     if (ov) {
-                        if (var2->nullified.empty()) {
-                            var2->nullified.assign(flat_gts.size(), 0);
-                        }
-                        for (uint32_t h : del_haps) {
-                            var2->nullified[h] = 1;
-                        }
+                        var2->nullified_haps.insert(var2->nullified_haps.end(), del_haps.begin(), del_haps.end());
                     }
                 }
             }
@@ -754,9 +853,17 @@ int main(int argc, char** argv) {
 
         std::vector<InfoSlot> info_plan;
         build_info_plan(var, parseFlag, info_plan);
+        std::string base_gt;
+        std::vector<uint32_t> hap_char_off;
+        if (!track_variants.empty()) {
+            build_base_gt_template(flat_gts, sample_offsets, base_gt, hap_char_off);
+        }
         std::string cached_gt_alt1;
         if (var.alt.size() == 1 && !track_variants.empty()) {
-            format_sample_gts(flat_gts, sample_offsets, 1, nullptr, cached_gt_alt1);
+            cached_gt_alt1 = base_gt;
+            for (size_t h = 0; h < flat_gts.size(); ++h) {
+                if (flat_gts[h] == 1) cached_gt_alt1[hap_char_off[h]] = '1';
+            }
         }
 
         static constexpr const char* TYPE_NAMES[4] = {"snp", "mnp", "ins", "del"};
@@ -829,10 +936,20 @@ int main(int argc, char** argv) {
             }
             if (first_info) out.push_back('.');
 
-            if (!cached_gt_alt1.empty() && v.nullified.empty()) {
+            if (!cached_gt_alt1.empty() && v.nullified_haps.empty()) {
                 out.append(cached_gt_alt1);
             } else {
-                format_sample_gts(flat_gts, sample_offsets, static_cast<int>(v.altidx) + 1, &v.nullified, out);
+                const size_t gt_start = out.size();
+                out.append(base_gt);
+                const size_t altidx1 = v.altidx + 1;
+                if (altidx1 < haps_for_alt.size()) {
+                    for (uint32_t h : haps_for_alt[altidx1]) {
+                        out[gt_start + hap_char_off[h]] = '1';
+                    }
+                }
+                for (uint32_t h : v.nullified_haps) {
+                    out[gt_start + hap_char_off[h]] = '.';
+                }
             }
 
             if (direct_stream && out.size() >= (1ULL << 20)) {
