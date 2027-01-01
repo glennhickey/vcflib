@@ -17,6 +17,7 @@
 // move changes none of their sequences.
 
 #include "vcf-fast-io.hpp"
+#include "bcf-fast-io.hpp"
 
 #include <htslib/faidx.h>
 
@@ -36,6 +37,7 @@
 
 using namespace std;
 using namespace vcflib::fastio;
+using namespace vcflib::bcfio;
 
 namespace {
 
@@ -47,7 +49,7 @@ inline void upper_inplace(std::string& s) {
     for (char& c : s) c = fast_upper(c);
 }
 
-inline void write_int64(BufferedWriter& w, int64_t v) {
+inline void write_int64(BgzfOutputStream& w, int64_t v) {
     if (v < 0) {
         w.put_char('-');
         v = -v;
@@ -139,6 +141,11 @@ private:
 struct Record {
     string line;                  // kept as is apart from POS, REF and ALT
     size_t tabs[5];               // positions of the first five tabs in line
+    std::vector<uint8_t> raw_bcf; // kept verbatim if !changed in BCF2 mode
+    uint32_t l_shared = 0;
+    uint32_t l_indiv = 0;
+    size_t alleles_off = 0;
+    size_t post_alleles_off = 0;
     string chrom;
     int64_t pos = 0;
     string ref;
@@ -215,8 +222,48 @@ static bool parseRecord(string&& line, Record& rec, std::string& cached_fmt, int
     if (gtIndex < 0) return true;
 
     if (gtIndex == 0 && fmt.size() == 2) {
-        // Fast GT-only single-pass byte loop (no per-sample memchr calls)
+        // SIMD + scalar single-pass GT-only loop (no per-sample memchr calls)
         int s_idx = 0;
+        const char* p = t8 + 1;
+        if (GT_BLOCK_SAMPLES > 0) {
+            const size_t stride = GT_BLOCK_SAMPLES * 4;
+            while (p + stride < end) {
+                uint32_t ones = 0;
+                if (simd_try_gt_01(p, ones)) {
+                    if (ones != 0) {
+                        for (size_t h = 0; h < GT_BLOCK_SAMPLES * 2; ++h) {
+                            if (p[h * 2] == '1') {
+                                rec.calls.emplace_back(s_idx * 2 + static_cast<int>(h), 1);
+                            }
+                        }
+                    }
+                    s_idx += static_cast<int>(GT_BLOCK_SAMPLES);
+                    p += stride;
+                    continue;
+                }
+                // Parse one sample up to '\t' (or end), then re-enter SIMD loop
+                int h = 0, allele = 0;
+                bool valid = true, has_digits = false, in_trailing = false;
+                auto flush_one = [&]() {
+                    if (h <= 1 && valid && has_digits && allele > 0) {
+                        rec.calls.emplace_back(s_idx * 2 + h, allele);
+                    }
+                    ++h; allele = 0; valid = false; has_digits = false;
+                };
+                while (p < end) {
+                    const unsigned char ch = static_cast<unsigned char>(*p++);
+                    if (ch == '\t') break;
+                    if (!in_trailing) {
+                        if (ch == '|' || ch == '/') { flush_one(); valid = true; }
+                        else if (ch == ':') { flush_one(); in_trailing = true; }
+                        else if (ch >= '0' && ch <= '9') { allele = allele * 10 + (ch - '0'); has_digits = true; }
+                        else { valid = false; }
+                    }
+                }
+                if (!in_trailing) flush_one();
+                ++s_idx;
+            }
+        }
         int h = 0;
         int allele = 0;
         bool valid = true;
@@ -231,7 +278,7 @@ static bool parseRecord(string&& line, Record& rec, std::string& cached_fmt, int
             valid = false;
             has_digits = false;
         };
-        for (const char* p = t8 + 1; p < end; ++p) {
+        for (; p < end; ++p) {
             const unsigned char ch = static_cast<unsigned char>(*p);
             if (ch == '\t') {
                 if (!in_trailing) flush_hap();
@@ -314,8 +361,8 @@ static int64_t alleleEnd(const Record& rec, int allele) {
     const string& r = rec.ref;
     if (allele < 1 || allele > (int)rec.alts.size()) return rec.pos + (int64_t)r.size() - 1;
     const string& a = rec.alts[allele - 1];
-    size_t i = 0;
-    while (i + 1 < r.size() && i + 1 < a.size() && r[r.size() - 1 - i] == a[a.size() - 1 - i]) ++i;
+    const size_t lim = std::min(r.size(), a.size());
+    const size_t i = (lim > 1) ? simd_lcs(r.data() + r.size(), a.data() + a.size(), lim - 1) : 0;
     return rec.pos + (int64_t)(r.size() - i) - 1;
 }
 
@@ -405,7 +452,134 @@ static void normalize(Record& rec, RefCache& refs, int64_t limit, bool mayMove, 
     }
 }
 
-static void writeRecord(const Record& rec, BufferedWriter& writer) {
+static bool parseBcfRecord(std::vector<uint8_t>&& raw,
+                           uint32_t l_shared,
+                           uint32_t l_indiv,
+                           const BcfHeader& hdr,
+                           int32_t id_GT,
+                           Record& rec) {
+    rec.raw_bcf = std::move(raw);
+    rec.l_shared = l_shared;
+    rec.l_indiv = l_indiv;
+    const uint8_t* shared = rec.raw_bcf.data() + 8;
+    const uint8_t* indiv = shared + l_shared;
+
+    int32_t chrom_id = 0, pos0 = 0;
+    uint16_t n_allele = 0;
+    uint32_t n_fmt_sample = 0;
+    std::memcpy(&chrom_id, shared, 4);
+    std::memcpy(&pos0, shared + 4, 4);
+    std::memcpy(&n_allele, shared + 18, 2);
+    std::memcpy(&n_fmt_sample, shared + 20, 4);
+    const uint8_t n_fmt = static_cast<uint8_t>(n_fmt_sample >> 24);
+    const uint32_t n_samples = n_fmt_sample & 0x00ffffffu;
+
+    rec.chrom = hdr.contig_name(chrom_id);
+    rec.pos = static_cast<int64_t>(pos0) + 1;
+
+    size_t cur = BCF_FIXED_SHARED_LEN;
+    uint8_t vt = 0;
+    size_t vc = 0;
+    const uint8_t* vp = nullptr;
+    if (!read_typed(shared, l_shared, cur, vt, vc, vp)) return false; // skip ID
+    rec.alleles_off = cur;
+
+    std::string_view sv;
+    rec.ref.clear();
+    rec.alts.clear();
+    if (n_allele >= 1) {
+        if (!read_bcf_str(shared, l_shared, cur, sv, true)) return false;
+        rec.ref.assign(sv.data(), sv.size());
+    }
+    if (n_allele > 1) {
+        rec.alts.reserve(n_allele - 1);
+        for (uint16_t a = 1; a < n_allele; ++a) {
+            if (!read_bcf_str(shared, l_shared, cur, sv, true)) return false;
+            rec.alts.emplace_back(sv.data(), sv.size());
+        }
+    }
+    rec.post_alleles_off = cur;
+
+    rec.editable = (rec.alts.size() == 1 && plainBases(rec.ref) && plainBases(rec.alts[0]));
+    upper_inplace(rec.ref);
+    if (rec.editable) upper_inplace(rec.alts[0]);
+
+    rec.calls.clear();
+    uint8_t gt_type = 0;
+    size_t ploidy = 0;
+    const uint8_t* gt_data = nullptr;
+    if (!locate_format_gt(indiv, l_indiv, n_fmt, n_samples, id_GT, gt_type, ploidy, gt_data) ||
+        ploidy == 0 || (gt_type != 1 && gt_type != 2 && gt_type != 3)) {
+        return true;
+    }
+
+    uint32_t s = 0;
+    if (gt_type == 1 && ploidy == 2) {
+        // 64-bit word skip over 4 diploid samples at a time when all alleles are missing or ref (0..3).
+        while (s + 4 <= n_samples) {
+            uint64_t word = 0;
+            std::memcpy(&word, gt_data + s * 2, 8);
+            if ((word & 0xFCFCFCFCFCFCFCFCULL) == 0) {
+                s += 4;
+                continue;
+            }
+            for (int h = 0; h < 2; ++h) {
+                const int8_t raw_g = static_cast<int8_t>(gt_data[s * 2 + h]);
+                if (raw_g == BCF_INT8_VECTOR_END) break;
+                if (raw_g >= 4) rec.calls.emplace_back(static_cast<int>(s) * 2 + h, (raw_g >> 1) - 1);
+            }
+            ++s;
+        }
+    }
+    const size_t max_h = std::min<size_t>(ploidy, 2);
+    for (; s < n_samples; ++s) {
+        for (size_t h = 0; h < max_h; ++h) {
+            int32_t v = 0;
+            int32_t vend = BCF_INT8_VECTOR_END;
+            if (gt_type == 1) {
+                v = static_cast<int8_t>(gt_data[s * ploidy + h]);
+                vend = BCF_INT8_VECTOR_END;
+            } else if (gt_type == 2) {
+                int16_t x = 0;
+                std::memcpy(&x, gt_data + (s * ploidy + h) * 2, 2);
+                v = x;
+                vend = BCF_INT16_VECTOR_END;
+            } else {
+                std::memcpy(&v, gt_data + (s * ploidy + h) * 4, 4);
+                vend = BCF_INT32_VECTOR_END;
+            }
+            if (v == vend) break;
+            if (v >= 4) rec.calls.emplace_back(static_cast<int>(s) * 2 + static_cast<int>(h), (v >> 1) - 1);
+        }
+    }
+    return true;
+}
+
+static void writeBcfRecord(const Record& rec, BgzfOutputStream& writer, std::vector<uint8_t>& scratch_shared) {
+    if (!rec.changed) {
+        writer.write(rec.raw_bcf.data(), rec.raw_bcf.size());
+        return;
+    }
+    const uint8_t* shared = rec.raw_bcf.data() + 8;
+    const uint8_t* indiv = shared + rec.l_shared;
+    scratch_shared.clear();
+    scratch_shared.reserve(rec.l_shared + 16);
+    scratch_shared.insert(scratch_shared.end(), shared, shared + rec.alleles_off);
+    const int32_t pos0 = static_cast<int32_t>(rec.pos > 0 ? rec.pos - 1 : 0);
+    const int32_t rlen = static_cast<int32_t>(rec.ref.size());
+    std::memcpy(scratch_shared.data() + 4, &pos0, 4);
+    std::memcpy(scratch_shared.data() + 8, &rlen, 4);
+    append_typed_str(scratch_shared, rec.ref);
+    append_typed_str(scratch_shared, rec.alts[0]);
+    scratch_shared.insert(scratch_shared.end(), shared + rec.post_alleles_off, shared + rec.l_shared);
+    const uint32_t out_l_shared = static_cast<uint32_t>(scratch_shared.size());
+    writer.write(&out_l_shared, 4);
+    writer.write(&rec.l_indiv, 4);
+    writer.write(scratch_shared.data(), scratch_shared.size());
+    if (rec.l_indiv > 0) writer.write(indiv, rec.l_indiv);
+}
+
+static void writeRecord(const Record& rec, BgzfOutputStream& writer) {
     if (!rec.changed) {
         writer.write(rec.line);
         writer.put_char('\n');
@@ -427,7 +601,8 @@ static void writeRecord(const Record& rec, BufferedWriter& writer) {
 // all records at one position: limits come from earlier positions only, so their order
 // within the group does not matter
 static void processGroup(vector<Record>& group, vector<int64_t>& lastEnd, vector<int>& count,
-                         RefCache& refs, Stats& stats, BufferedWriter& writer) {
+                         RefCache& refs, Stats& stats, BgzfOutputStream& writer,
+                         bool is_bcf, std::vector<uint8_t>& scratch_shared) {
     std::fill(count.begin(), count.end(), 0);
     for (const auto& rec : group) {
         for (const auto& call : rec.calls) {
@@ -455,7 +630,8 @@ static void processGroup(vector<Record>& group, vector<int64_t>& lastEnd, vector
         for (const auto& call : rec.calls) {
             lastEnd[call.first] = max(lastEnd[call.first], alleleEnd(rec, call.second));
         }
-        writeRecord(rec, writer);
+        if (is_bcf) writeBcfRecord(rec, writer, scratch_shared);
+        else writeRecord(rec, writer);
     }
     group.clear();
 }
@@ -463,16 +639,25 @@ static void processGroup(vector<Record>& group, vector<int64_t>& lastEnd, vector
 int main(int argc, char** argv) {
     string fasta;
     bool printStats = false;
+    const char* output_type = nullptr;
+    const char* output_file = nullptr;
+    int threads = 1;
     static struct option longOptions[] = {
         {"fasta-reference", required_argument, 0, 'f'},
         {"stats", no_argument, 0, 's'},
         {"help", no_argument, 0, 'h'},
+        {"output-type", required_argument, 0, 'O'},
+        {"output", required_argument, 0, 'o'},
+        {"threads", required_argument, 0, 't'},
         {0, 0, 0, 0}};
     int c;
-    while ((c = getopt_long(argc, argv, "f:sh", longOptions, nullptr)) != -1) {
+    while ((c = getopt_long(argc, argv, "f:shO:o:t:", longOptions, nullptr)) != -1) {
         switch (c) {
         case 'f': fasta = optarg; break;
         case 's': printStats = true; break;
+        case 'O': output_type = optarg; break;
+        case 'o': output_file = optarg; break;
+        case 't': threads = std::max(1, std::atoi(optarg)); break;
         case 'h': printSummary(argv); return 0;
         default: printSummary(argv); return 1;
         }
@@ -487,46 +672,120 @@ int main(int argc, char** argv) {
     vector<int> count;
     vector<Record> group;
     set<string> doneChroms;
-    LineReader reader(stdin, nullptr);
-    BufferedWriter writer(stdout);
-    string line;
+    std::vector<uint8_t> scratch_shared;
+
+    const char* in_filename = (optind < argc) ? argv[optind] : nullptr;
+    const int io_threads = (threads > 1) ? std::min(threads, 4) : 1;
+    std::string io_err;
+    BgzfInputStream in_stream;
+    if (!in_stream.open(in_filename, io_threads, io_err)) {
+        cerr << "error: " << io_err << endl;
+        return 1;
+    }
+    bool is_bcf = false;
+    if (!in_stream.peek_is_bcf(is_bcf, io_err)) {
+        cerr << "error: " << io_err << endl;
+        return 1;
+    }
+    OutFormat out_fmt = OutFormat::VcfPlain;
+    int out_level = 4;
+    if (!parse_output_spec(output_type, output_file, is_bcf, out_fmt, out_level, io_err)) {
+        cerr << "error: " << io_err << endl;
+        return 1;
+    }
+    BgzfOutputStream writer;
+    if (!writer.open(output_file, out_fmt, out_level, io_threads, io_err)) {
+        cerr << "error: " << io_err << endl;
+        return 1;
+    }
+
     string chrom;
-    string cached_fmt;
-    int cached_gt_idx = -1;
     int64_t lastPos = 0;
-    while (reader.next_line(line)) {
-        if (line.empty()) continue;
-        if (line[0] == '#') {
-            writer.write(line);
-            writer.put_char('\n');
-            continue;
-        }
-        Record rec;
-        if (!parseRecord(std::move(line), rec, cached_fmt, cached_gt_idx)) {
-            cerr << "error: could not parse VCF line: " << rec.line.substr(0, 200) << endl;
+
+    if (is_bcf) {
+        BcfHeader hdr;
+        if (!hdr.read_from(in_stream, io_err)) {
+            cerr << "error: " << io_err << endl;
             return 1;
         }
-        if (rec.chrom != chrom) {
-            if (!group.empty()) processGroup(group, lastEnd, count, refs, stats, writer);
-            if (!chrom.empty()) doneChroms.insert(chrom);
-            if (doneChroms.count(rec.chrom)) {
-                cerr << "error: input is not sorted: " << rec.chrom << " appears again after " << chrom << endl;
+        const int32_t id_GT = hdr.find_id("GT");
+        hdr.write_to(writer);
+
+        std::vector<uint8_t> raw;
+        uint32_t l_shared = 0, l_indiv = 0;
+        int rc = 0;
+        while ((rc = in_stream.next_bcf_record(raw, l_shared, l_indiv)) == 1) {
+            Record rec;
+            if (!parseBcfRecord(std::move(raw), l_shared, l_indiv, hdr, id_GT, rec)) {
+                cerr << "error: corrupt BCF2 record" << endl;
                 return 1;
             }
-            chrom = rec.chrom;
-            lastPos = 0;
-            fill(lastEnd.begin(), lastEnd.end(), 0);
-        } else if (rec.pos < lastPos) {
-            cerr << "error: input is not sorted: " << chrom << ":" << rec.pos << " after " << chrom << ":" << lastPos << endl;
-            return 1;
-        } else if (rec.pos != lastPos && !group.empty()) {
-            processGroup(group, lastEnd, count, refs, stats, writer);
+            if (rec.chrom != chrom) {
+                if (!group.empty()) processGroup(group, lastEnd, count, refs, stats, writer, true, scratch_shared);
+                if (!chrom.empty()) doneChroms.insert(chrom);
+                if (doneChroms.count(rec.chrom)) {
+                    cerr << "error: input is not sorted: " << rec.chrom << " appears again after " << chrom << endl;
+                    return 1;
+                }
+                chrom = rec.chrom;
+                lastPos = 0;
+                fill(lastEnd.begin(), lastEnd.end(), 0);
+            } else if (rec.pos < lastPos) {
+                cerr << "error: input is not sorted: " << chrom << ":" << rec.pos << " after " << chrom << ":" << lastPos << endl;
+                return 1;
+            } else if (rec.pos != lastPos && !group.empty()) {
+                processGroup(group, lastEnd, count, refs, stats, writer, true, scratch_shared);
+            }
+            lastPos = rec.pos;
+            group.push_back(std::move(rec));
         }
-        lastPos = rec.pos;
-        group.push_back(std::move(rec));
+        if (rc < 0) {
+            cerr << "error: corrupt or truncated BCF2 record" << endl;
+            return 1;
+        }
+        if (!group.empty()) processGroup(group, lastEnd, count, refs, stats, writer, true, scratch_shared);
+    } else {
+        string line;
+        string cached_fmt;
+        int cached_gt_idx = -1;
+        while (in_stream.next_line(line)) {
+            if (line.empty()) continue;
+            if (line[0] == '#') {
+                writer.write(line);
+                writer.put_char('\n');
+                continue;
+            }
+            Record rec;
+            if (!parseRecord(std::move(line), rec, cached_fmt, cached_gt_idx)) {
+                cerr << "error: could not parse VCF line: " << rec.line.substr(0, 200) << endl;
+                return 1;
+            }
+            if (rec.chrom != chrom) {
+                if (!group.empty()) processGroup(group, lastEnd, count, refs, stats, writer, false, scratch_shared);
+                if (!chrom.empty()) doneChroms.insert(chrom);
+                if (doneChroms.count(rec.chrom)) {
+                    cerr << "error: input is not sorted: " << rec.chrom << " appears again after " << chrom << endl;
+                    return 1;
+                }
+                chrom = rec.chrom;
+                lastPos = 0;
+                fill(lastEnd.begin(), lastEnd.end(), 0);
+            } else if (rec.pos < lastPos) {
+                cerr << "error: input is not sorted: " << chrom << ":" << rec.pos << " after " << chrom << ":" << lastPos << endl;
+                return 1;
+            } else if (rec.pos != lastPos && !group.empty()) {
+                processGroup(group, lastEnd, count, refs, stats, writer, false, scratch_shared);
+            }
+            lastPos = rec.pos;
+            group.push_back(std::move(rec));
+        }
+        if (!group.empty()) processGroup(group, lastEnd, count, refs, stats, writer, false, scratch_shared);
     }
-    if (!group.empty()) processGroup(group, lastEnd, count, refs, stats, writer);
-    writer.flush();
+    if (!writer.close(io_err)) {
+        cerr << "error: " << io_err << endl;
+        return 1;
+    }
+    in_stream.close();
     if (printStats) {
         cerr << "records\t" << stats.records << endl
              << "not biallelic or not plain bases (passed through)\t" << stats.skipped << endl

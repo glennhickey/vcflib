@@ -32,10 +32,10 @@ bool VariantAllele::is_pure_indel(void) {
 // shift 1bp in between the two variants to be in the "left" (first) allele
 void shift_mid_left(VariantAllele& a, VariantAllele& b) {
     if (!b.is_pure_indel()) {
-        a.alt.append(b.alt.substr(0,1));
-        a.ref.append(b.ref.substr(0,1));
-        b.alt = b.alt.substr(1);
-        b.ref = b.ref.substr(1);
+        a.alt.push_back(b.alt.front());
+        a.ref.push_back(b.ref.front());
+        b.alt.erase(0, 1);
+        b.ref.erase(0, 1);
         ++b.position;
     } else {
         a.alt.append(b.alt);
@@ -49,10 +49,10 @@ void shift_mid_left(VariantAllele& a, VariantAllele& b) {
 // shift 1bp in between the two variants to be in the "right" (second) allele
 void shift_mid_right(VariantAllele& a, VariantAllele& b) {
     if (!a.is_pure_indel()) {
-        b.alt = a.alt.substr(a.alt.size()-1,1) + b.alt;
-        b.ref = a.ref.substr(a.ref.size()-1,1) + b.ref;
-        a.alt = a.alt.substr(0,a.alt.size()-1);
-        a.ref = a.ref.substr(0,a.ref.size()-1);
+        b.alt.insert(b.alt.begin(), a.alt.back());
+        b.ref.insert(b.ref.begin(), a.ref.back());
+        a.alt.pop_back();
+        a.ref.pop_back();
         --b.position;
     } else {
         // a is pure indel

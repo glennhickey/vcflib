@@ -309,6 +309,7 @@ set(BINS
     vcfinfosummarize
     vcfcreatemulti
     vcfleftshift
+    vcfmergeduplicates
 )
 
 set(WFBINS # Introduce wavefront dependency
@@ -611,6 +612,7 @@ add_pydoctest(vcf2tsv)
 add_pydoctest(vcfallelicprimitives)
 add_pydoctest(vcfwave)
 add_pydoctest(vcfleftshift)
+add_pydoctest(vcfmergeduplicates)
 add_pydoctest(vcffilter)
 if (ZIG)
   add_pydoctest(vcfcreatemulti)

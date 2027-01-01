@@ -8,6 +8,9 @@
 */
 
 #include "vcf-fast-io.hpp"
+#include "bcf-fast-io.hpp"
+
+#include <getopt.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -21,6 +24,7 @@
 
 using namespace std;
 using namespace vcflib::fastio;
+using namespace vcflib::bcfio;
 
 namespace {
 
@@ -31,7 +35,7 @@ inline bool is_target_info_header(std::string_view line) {
            line.rfind("##INFO=<ID=AN,", 0) == 0;
 }
 
-inline void emit_fixup_info_headers(BufferedWriter& w) {
+inline void emit_fixup_info_headers(BgzfOutputStream& w) {
     static constexpr std::string_view kInfoHeaders =
         "##INFO=<ID=AC,Number=A,Type=Integer,Description=\"Total number of alternate alleles in called genotypes\">\n"
         "##INFO=<ID=AF,Number=A,Type=Float,Description=\"Estimated allele frequency in the range (0,1]\">\n"
@@ -41,7 +45,7 @@ inline void emit_fixup_info_headers(BufferedWriter& w) {
 }
 
 
-inline void write_ac_value(BufferedWriter& w, const std::vector<uint64_t>& ac, int n_alts) {
+inline void write_ac_value(BgzfOutputStream& w, const std::vector<uint64_t>& ac, int n_alts) {
     w.write("AC=");
     for (int i = 0; i < n_alts; ++i) {
         if (i > 0) w.put_char(',');
@@ -49,7 +53,7 @@ inline void write_ac_value(BufferedWriter& w, const std::vector<uint64_t>& ac, i
     }
 }
 
-inline void write_af_value(BufferedWriter& w, const std::vector<uint64_t>& ac, int n_alts, uint64_t an) {
+inline void write_af_value(BgzfOutputStream& w, const std::vector<uint64_t>& ac, int n_alts, uint64_t an) {
     w.write("AF=");
     char fbuf[32];
     for (int i = 0; i < n_alts; ++i) {
@@ -64,12 +68,12 @@ inline void write_af_value(BufferedWriter& w, const std::vector<uint64_t>& ac, i
     }
 }
 
-inline void write_an_value(BufferedWriter& w, uint64_t an) {
+inline void write_an_value(BgzfOutputStream& w, uint64_t an) {
     w.write("AN=");
     w.write_uint(an);
 }
 
-inline void write_ns_value(BufferedWriter& w, uint64_t ns) {
+inline void write_ns_value(BgzfOutputStream& w, uint64_t ns) {
     w.write("NS=");
     w.write_uint(ns);
 }
@@ -77,12 +81,10 @@ inline void write_ns_value(BufferedWriter& w, uint64_t ns) {
 } // namespace
 
 int main(int argc, char** argv) {
-
-  if (argc == 1 || ((argc > 1) && std::strcmp(argv[1], "-h") == 0) ||
-      ((argc > 1) && std::strcmp(argv[1], "--help") == 0)) {
-    cerr << "usage: " << argv[0] << " <vcf file>" << endl << endl
-         << "Generates a VCF stream where AC and NS have been generated for each record using sample genotypes" << endl << endl;
-      cerr << R"(
+    if (argc == 1) {
+        cerr << "usage: " << argv[0] << " [-O TYPE] [-o FILE] [-t N] <vcf/bcf file>" << endl << endl
+             << "Generates a VCF/BCF stream where AC and NS have been generated for each record using sample genotypes" << endl << endl;
+        cerr << R"(
 
 Count the allele frequencies across alleles present in each record in the VCF file. (Similar to vcftools --freq.)
 
@@ -95,38 +97,232 @@ example:
 Would downsample file.vcf to only NA12878, removing sites for which the sample
 was not called as polymorphic.
 )";
-
-    cerr << endl << "Type: transformation" << endl << endl;
+        cerr << endl << "Type: transformation" << endl << endl;
         return 1;
     }
 
-    FILE* raw_fp = nullptr;
-    gzFile gz_fp = nullptr;
-    bool close_raw = false;
-
-    if (std::strcmp(argv[1], "-") == 0) {
-        raw_fp = stdin;
-    } else {
-        const char* filename = argv[1];
-        if (is_gzip_file(filename)) {
-            gz_fp = gzopen(filename, "rb");
-            if (!gz_fp) {
-                cerr << "vcffixup: could not open " << filename << endl;
+    const char* output_type = nullptr;
+    const char* output_file = nullptr;
+    int threads = 1;
+    static struct option long_options[] = {
+        {"help", no_argument, nullptr, 'h'},
+        {"output-type", required_argument, nullptr, 'O'},
+        {"output", required_argument, nullptr, 'o'},
+        {"threads", required_argument, nullptr, 't'},
+        {nullptr, 0, nullptr, 0}
+    };
+    int c;
+    while ((c = getopt_long(argc, argv, "hO:o:t:", long_options, nullptr)) != -1) {
+        switch (c) {
+            case 'h':
+                cerr << "usage: " << argv[0] << " [-O TYPE] [-o FILE] [-t N] <vcf/bcf file>" << endl;
                 return 1;
-            }
-            gzbuffer(gz_fp, IO_BUF_SIZE);
-        } else {
-            raw_fp = std::fopen(filename, "rb");
-            if (!raw_fp) {
-                cerr << "vcffixup: could not open " << filename << endl;
+            case 'O':
+                output_type = optarg;
+                break;
+            case 'o':
+                output_file = optarg;
+                break;
+            case 't':
+                threads = std::max(1, std::atoi(optarg));
+                break;
+            default:
                 return 1;
-            }
-            close_raw = true;
         }
     }
 
-    LineReader reader(raw_fp, gz_fp);
-    BufferedWriter writer(stdout);
+    const char* in_filename = (optind < argc) ? argv[optind] : "-";
+    const int io_threads = (threads > 1) ? std::min(threads, 4) : 1;
+    std::string io_err;
+    BgzfInputStream in_stream;
+    if (!in_stream.open(in_filename, io_threads, io_err)) {
+        cerr << "vcffixup: " << io_err << endl;
+        return 1;
+    }
+    bool input_is_bcf = false;
+    if (!in_stream.peek_is_bcf(input_is_bcf, io_err)) {
+        cerr << "vcffixup: " << io_err << endl;
+        return 1;
+    }
+    OutFormat out_fmt = OutFormat::VcfPlain;
+    int out_level = 4;
+    if (!parse_output_spec(output_type, output_file, input_is_bcf, out_fmt, out_level, io_err)) {
+        cerr << "vcffixup: " << io_err << endl;
+        return 1;
+    }
+    BgzfOutputStream writer;
+    if (!writer.open(output_file, out_fmt, out_level, io_threads, io_err)) {
+        cerr << "vcffixup: " << io_err << endl;
+        return 1;
+    }
+
+    std::vector<uint64_t> ac;
+    if (input_is_bcf) {
+        BcfHeader hdr;
+        if (!hdr.read_from(in_stream, io_err)) {
+            cerr << "vcffixup: " << io_err << endl;
+            return 1;
+        }
+        const int32_t id_AC = hdr.ensure_info(
+            "AC", "A", "Integer", "Total number of alternate alleles in called genotypes", true);
+        const int32_t id_AF = hdr.ensure_info(
+            "AF", "A", "Float", "Estimated allele frequency in the range (0,1]", true);
+        const int32_t id_NS = hdr.ensure_info(
+            "NS", "1", "Integer", "Number of samples with data", true);
+        const int32_t id_AN = hdr.ensure_info(
+            "AN", "1", "Integer", "Total number of alleles in called genotypes", true);
+        const int32_t id_GT = hdr.find_id("GT");
+        hdr.write_to(writer);
+
+        std::vector<uint8_t> raw_rec;
+        std::vector<uint8_t> new_shared;
+        std::vector<float> af_vals;
+        uint32_t l_shared = 0, l_indiv = 0;
+        int rc = 0;
+        while ((rc = in_stream.next_bcf_record(raw_rec, l_shared, l_indiv)) == 1) {
+            const uint8_t* shared = raw_rec.data() + 8;
+            const uint8_t* indiv = shared + l_shared;
+            uint16_t n_info = 0, n_allele = 0;
+            uint32_t n_fmt_sample = 0;
+            std::memcpy(&n_info, shared + 16, 2);
+            std::memcpy(&n_allele, shared + 18, 2);
+            std::memcpy(&n_fmt_sample, shared + 20, 4);
+            const uint8_t n_fmt = static_cast<uint8_t>(n_fmt_sample >> 24);
+            const uint32_t n_samples = n_fmt_sample & 0x00ffffffu;
+            const int n_alts = (n_allele > 0) ? static_cast<int>(n_allele - 1) : 0;
+
+            ac.assign(static_cast<size_t>(n_alts), 0);
+            uint64_t an = 0;
+            uint64_t ns = 0;
+
+            uint8_t gt_type = 0;
+            size_t ploidy = 0;
+            const uint8_t* gt_data = nullptr;
+            if (locate_format_gt(indiv, l_indiv, n_fmt, n_samples, id_GT, gt_type, ploidy, gt_data) &&
+                ploidy > 0 && (gt_type == 1 || gt_type == 2 || gt_type == 3)) {
+                if (n_alts == 1 && ploidy == 2 && gt_type == 1) {
+                    count_bcf_gt_diploid_biallelic_i8(gt_data, n_samples, ac[0], an, ns);
+                } else {
+                    for (uint32_t s = 0; s < n_samples; ++s) {
+                        bool sample_has_data = false;
+                        for (size_t h = 0; h < ploidy; ++h) {
+                            int32_t v = 0;
+                            int32_t vend = BCF_INT8_VECTOR_END;
+                            if (gt_type == 1) {
+                                v = static_cast<int8_t>(gt_data[s * ploidy + h]);
+                                vend = BCF_INT8_VECTOR_END;
+                            } else if (gt_type == 2) {
+                                int16_t x = 0;
+                                std::memcpy(&x, gt_data + (s * ploidy + h) * 2, 2);
+                                v = x;
+                                vend = BCF_INT16_VECTOR_END;
+                            } else {
+                                std::memcpy(&v, gt_data + (s * ploidy + h) * 4, 4);
+                                vend = BCF_INT32_VECTOR_END;
+                            }
+                            if (v == vend) break;
+                            if (v >= 2) {
+                                sample_has_data = true;
+                                ++an;
+                                const int allele = (v >> 1) - 1;
+                                if (allele >= 1 && allele <= n_alts) {
+                                    ++ac[static_cast<size_t>(allele - 1)];
+                                }
+                            }
+                        }
+                        if (sample_has_data) ++ns;
+                    }
+                }
+            }
+
+            size_t cur = BCF_FIXED_SHARED_LEN;
+            uint8_t vt = 0;
+            size_t vc = 0;
+            const uint8_t* vp = nullptr;
+            if (!read_typed(shared, l_shared, cur, vt, vc, vp)) return 1; // ID
+            for (uint16_t a = 0; a < n_allele; ++a) {
+                if (!read_typed(shared, l_shared, cur, vt, vc, vp)) return 1;
+            }
+            if (!read_typed(shared, l_shared, cur, vt, vc, vp)) return 1; // FILTER
+            const size_t info_off = cur;
+
+            new_shared.clear();
+            new_shared.reserve(l_shared + 64);
+            new_shared.insert(new_shared.end(), shared, shared + info_off);
+
+            auto write_ac = [&]() {
+                append_typed_int_scalar(new_shared, id_AC);
+                append_typed_int_vec(new_shared, ac.data(), static_cast<size_t>(n_alts));
+            };
+            auto write_af = [&]() {
+                af_vals.resize(static_cast<size_t>(n_alts));
+                for (int i = 0; i < n_alts; ++i) {
+                    af_vals[static_cast<size_t>(i)] =
+                        (an == 0 || ac[static_cast<size_t>(i)] == 0)
+                            ? 0.0f
+                            : static_cast<float>(static_cast<double>(ac[static_cast<size_t>(i)]) / static_cast<double>(an));
+                }
+                append_typed_int_scalar(new_shared, id_AF);
+                append_typed_float_vec(new_shared, af_vals.data(), af_vals.size());
+            };
+            auto write_an = [&]() {
+                append_typed_int_scalar(new_shared, id_AN);
+                append_typed_int_scalar(new_shared, static_cast<int64_t>(an));
+            };
+            auto write_ns = [&]() {
+                append_typed_int_scalar(new_shared, id_NS);
+                append_typed_int_scalar(new_shared, static_cast<int64_t>(ns));
+            };
+
+            bool wrote_ac = false, wrote_af = false, wrote_an = false, wrote_ns = false;
+            uint16_t out_n_info = 0;
+            for (uint16_t ii = 0; ii < n_info; ++ii) {
+                const size_t kv_start = cur;
+                int64_t key = -1;
+                if (!read_scalar_int(shared, l_shared, cur, key)) return 1;
+                if (!read_typed(shared, l_shared, cur, vt, vc, vp)) return 1;
+                if (key == id_AC) {
+                    if (!wrote_ac) {
+                        if (n_alts > 0) { write_ac(); ++out_n_info; }
+                        wrote_ac = true;
+                    }
+                } else if (key == id_AF) {
+                    if (!wrote_af) {
+                        if (n_alts > 0) { write_af(); ++out_n_info; }
+                        wrote_af = true;
+                    }
+                } else if (key == id_AN) {
+                    if (!wrote_an) { write_an(); ++out_n_info; wrote_an = true; }
+                } else if (key == id_NS) {
+                    if (!wrote_ns) { write_ns(); ++out_n_info; wrote_ns = true; }
+                } else {
+                    new_shared.insert(new_shared.end(), shared + kv_start, shared + cur);
+                    ++out_n_info;
+                }
+            }
+            if (!wrote_ac && n_alts > 0) { write_ac(); ++out_n_info; }
+            if (!wrote_af && n_alts > 0) { write_af(); ++out_n_info; }
+            if (!wrote_an) { write_an(); ++out_n_info; }
+            if (!wrote_ns) { write_ns(); ++out_n_info; }
+
+            std::memcpy(new_shared.data() + 16, &out_n_info, 2);
+            const uint32_t out_l_shared = static_cast<uint32_t>(new_shared.size());
+            writer.write(&out_l_shared, 4);
+            writer.write(&l_indiv, 4);
+            writer.write(new_shared.data(), new_shared.size());
+            if (l_indiv > 0) writer.write(indiv, l_indiv);
+        }
+        if (rc < 0) {
+            cerr << "vcffixup: corrupt or truncated BCF2 record" << endl;
+            return 1;
+        }
+        if (!writer.close(io_err)) {
+            cerr << "vcffixup: " << io_err << endl;
+            return 1;
+        }
+        in_stream.close();
+        return 0;
+    }
 
     std::string line;
     bool header_emitted = false;
@@ -134,9 +330,8 @@ was not called as polymorphic.
 
     std::string cached_fmt;
     int cached_gt_idx = -1;
-    std::vector<uint64_t> ac;
 
-    while (reader.next_line(line)) {
+    while (in_stream.next_line(line)) {
         if (line.empty()) continue;
 
         if (!header_emitted) {
@@ -210,8 +405,44 @@ was not called as polymorphic.
             std::string_view fmt(tabs[7] + 1, static_cast<size_t>(tabs[8] - (tabs[7] + 1)));
             int gt_idx = find_gt_index(fmt, cached_fmt, cached_gt_idx);
             if (gt_idx == 0 && fmt.size() == 2) {
-                // Fast GT-only single-pass byte loop (no per-sample memchr calls)
+                // SIMD + scalar single-pass GT-only loop (no per-sample memchr calls)
                 const char* p = tabs[8] + 1;
+                if (n_alts >= 1 && GT_BLOCK_SAMPLES > 0) {
+                    const size_t stride = GT_BLOCK_SAMPLES * 4;
+                    while (p + stride < end) {
+                        uint32_t ones = 0;
+                        if (!simd_try_gt_01(p, ones)) {
+                            // Parse one sample up to '\t' (or end), then re-enter SIMD loop
+                            bool is_missing = false, has_digits = false, sample_has_data = false, in_trailing = false;
+                            uint64_t val = 0;
+                            auto flush_one = [&]() {
+                                if (!is_missing && has_digits) {
+                                    sample_has_data = true;
+                                    ++an;
+                                    if (val >= 1 && val <= static_cast<uint64_t>(n_alts)) ++ac[val - 1];
+                                }
+                                is_missing = false; has_digits = false; val = 0;
+                            };
+                            while (p < end) {
+                                const unsigned char ch = static_cast<unsigned char>(*p++);
+                                if (ch == '\t') break;
+                                if (!in_trailing) {
+                                    if (ch == '|' || ch == '/') flush_one();
+                                    else if (ch == ':') { flush_one(); in_trailing = true; }
+                                    else if (ch == '.') is_missing = true;
+                                    else if (ch >= '0' && ch <= '9') { val = val * 10 + (ch - '0'); has_digits = true; }
+                                }
+                            }
+                            if (!in_trailing) flush_one();
+                            if (sample_has_data) ++ns;
+                            continue;
+                        }
+                        an += GT_BLOCK_SAMPLES * 2;
+                        ns += GT_BLOCK_SAMPLES;
+                        ac[0] += ones;
+                        p += stride;
+                    }
+                }
                 bool is_missing = false;
                 bool has_digits = false;
                 bool sample_has_data = false;
@@ -400,10 +631,11 @@ was not called as polymorphic.
     if (!header_emitted && !saw_chrom_header) {
         emit_fixup_info_headers(writer);
     }
-    writer.flush();
-
-    if (gz_fp) gzclose(gz_fp);
-    if (close_raw && raw_fp) std::fclose(raw_fp);
+    if (!writer.close(io_err)) {
+        cerr << "vcffixup: " << io_err << endl;
+        return 1;
+    }
+    in_stream.close();
 
     return 0;
 }
